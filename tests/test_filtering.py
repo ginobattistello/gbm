@@ -6,7 +6,7 @@ from scipy.integrate import quad
 from scipy.special import expit
 from scipy.stats import norm
 
-from gbmtoolbox import GaussianPrior, Priors, StateModel
+from gbmtoolbox import Config, GaussianPrior, Priors, StateModel, individual_fit
 from gbmtoolbox.state_model import prepare_subject_data
 
 
@@ -129,3 +129,86 @@ def test_standalone_evaluation_uses_the_fitting_filter_defaults():
     from gbmtoolbox.state_model import filter_settings
 
     assert filter_settings() == filter_settings(Config(verbose=False))
+
+
+@pytest.mark.parametrize("noise", ["process", "observation"])
+def test_invalid_callable_covariance_after_first_trial_is_rejected(noise):
+    model = StateModel(
+        observation=lambda x, phi, u: x[0],
+        priors=Priors(observation=GaussianPrior.empty()),
+        initial_state_covariance=1.0,
+        process_covariance=(lambda theta, u: u) if noise == "process" else 1.0,
+        observation_covariance=(lambda phi, u: u) if noise == "observation" else 3.0,
+    )
+    data = {"y": np.zeros(3), "u": np.array([1.0, -0.1, 1.0])}
+    with pytest.raises(ValueError, match=rf"{noise}_covariance.*trial 1"):
+        model.evaluate([], data)
+    with pytest.raises(ValueError, match=rf"subject 0.*{noise}_covariance.*trial 1"):
+        individual_fit([data], model, config=Config(verbose=False))
+
+
+def test_nonsymmetric_callable_Q_is_not_silently_symmetrized():
+    model = StateModel(
+        observation=lambda x, phi, u: x[0],
+        priors=Priors(observation=GaussianPrior.empty()),
+        initial_state=[0.0, 0.0],
+        process_covariance=lambda theta, u: jnp.array([[1.0, u], [0.0, 1.0]]),
+        observation_covariance=3.0,
+    )
+    with pytest.raises(ValueError, match="process_covariance.*trial 1.*symmetric"):
+        individual_fit([{"y": np.zeros(3), "u": np.array([0.0, 0.5, 0.0])}], model, config=Config(verbose=False))
+
+
+def test_callable_singular_Q_and_PD_R_keep_finite_derivatives():
+    model = StateModel(
+        evolution=lambda x, theta, u, y: theta[0] * x,
+        observation=lambda x, phi, u: x[0] + phi[0],
+        priors=Priors(GaussianPrior([0.8], [0.1]), GaussianPrior([0.0], [1.0])),
+        initial_state=[0.0, 0.0],
+        initial_state_covariance=np.diag([1.0, 0.0]),
+        process_covariance=lambda theta, u: jnp.diag(jnp.array([jnp.exp(theta[0]), 0.0])),
+        observation_covariance=lambda phi, u: jnp.exp(phi[0]),
+    )
+    prepared = prepare_subject_data({"y": np.array([0.1, -0.2, 0.3])})
+    objective = lambda p: jnp.sum(model.evaluate_jax(p, prepared)["loglik"])
+    parameters = jnp.array([0.8, 0.0])
+    assert np.all(np.isfinite(jax.grad(objective)(parameters)))
+    assert np.all(np.isfinite(jax.hessian(objective)(parameters)))
+    run = model.evaluate(parameters, {"y": np.array([0.1, -0.2, 0.3])})
+    np.testing.assert_array_equal(run["state_covariance"][:, 1, :], 0)
+
+
+def test_invalid_callable_Q_makes_candidate_score_nonfinite():
+    model = StateModel(
+        evolution=lambda x, theta, u, y: x,
+        observation=lambda x, phi, u: x[0],
+        priors=Priors(GaussianPrior([1.0], [1.0]), GaussianPrior.empty()),
+        process_covariance=lambda theta, u: theta[0],
+        observation_covariance=3.0,
+    )
+    prepared = prepare_subject_data({"y": np.zeros(1)})
+    assert np.isfinite(model.evaluate_jax(jnp.array([1.0]), prepared)["loglik"]).all()
+    assert not np.isfinite(model.evaluate_jax(jnp.array([-0.1]), prepared)["loglik"]).all()
+
+
+def test_filtered_prediction_labels_distinguish_plugin_probability_from_integration():
+    import matplotlib.pyplot as plt
+
+    model = StateModel(
+        observation=lambda x, phi, u: x[0] + 0.0 * phi[0],
+        family="bernoulli",
+        priors=Priors(observation=GaussianPrior([0.0], [1.0])),
+        initial_state=[1.0],
+        initial_state_covariance=4.0,
+    )
+    fit = individual_fit(np.array([1]), model, config=Config(verbose=False))
+    integrated = quad(lambda x: expit(x) * norm.pdf(x, loc=1, scale=2), -np.inf, np.inf, epsabs=1e-12)[0]
+    assert fit.output.prediction[0][0] == pytest.approx(expit(1.0), abs=1e-12)
+    assert integrated == pytest.approx(0.647726, abs=1e-6)
+    assert np.exp(fit.math.log_likelihood[0]) == pytest.approx(0.640822, abs=1e-6)
+    assert fit.output.prediction_method == "response_at_predicted_state_mean"
+    assert "response at predicted state mean" in fit.summary()
+    figure = fit.plot(display=False)
+    assert "predicted state mean" in figure.axes[0].get_title()
+    assert "plug-in" in figure.axes[0].get_ylabel()
+    plt.close(figure)

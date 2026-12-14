@@ -40,9 +40,11 @@ comes from the inference scheme alone, not from state filtering.
 Those last three rows are the easy ones to get wrong, so they are pointed out
 again at each model below.
 
-Note on the noise prior: both toolboxes now default to the same `Ga(1, 1)`
-prior on observation precision, so the continuous model is compared on equal
-terms. It assumes an observation SD of order 1, which is fine here because the
+The MATLAB driver explicitly sets the same Gamma(shape=1, rate=1) observation
+precision prior used by GBM. Matching priors does not make posterior
+approximations, transformed point summaries or evidence estimates identical.
+The continuous comparison uses **posterior mean SD** under each approximation.
+The prior assumes an observation SD of order 1, which is fine here because the
 simulated outcomes are already O(1). For data on a very different scale -- and
 especially with few trials -- state the scale instead with
 `observation_noise_prior_from_scale(y)`.
@@ -69,6 +71,7 @@ VBA_PATH = "/Users/gino.diez/Documents/MATLAB/VBA-toolbox-master"
 HERE = Path.cwd()
 DATA_MAT = HERE / "sim_data.mat"
 VBA_MAT = HERE / "vba_fits.mat"
+MATLAB_LOG = HERE / "vba_fit.log"
 
 # --- simulation settings ---------------------------------------------------
 N_SUBJECTS = 20
@@ -196,11 +199,18 @@ fit_cont = individual_fit(to_subject_list(cont_data), model_cont, config=cfg)
 fit_bin = individual_fit(to_subject_list(bin_data), model_bin, config=cfg)
 fit_cat = individual_fit(to_subject_list(cat_data), model_cat, config=cfg)
 
-# Collect the estimates. For the continuous model the noise SD is reported
-# separately from the observation parameters.
+if not all(d.laplace_valid for fit in (fit_cont, fit_bin, fit_cat) for d in fit.math.diagnostics):
+    raise RuntimeError("The comparison requires valid subject Laplace posteriors; inspect fit diagnostics.")
+
+# GBM reports exp(MAP log SD). For a matched posterior-mean comparison, use
+# E_q[SD] = exp(mu_log_SD + Var_q(log_SD)/2) under its Gaussian Laplace q.
+gbm_sigma_exp_log_mode = fit_cont.output.observation_noise_sd[:, 0]
+noise_index = fit_cont.input.observation_noise_slice.start
+log_sd_variance = np.array([cov[noise_index, noise_index] for cov in fit_cont.math.covariance])
+gbm_sigma_mean = gbm_sigma_exp_log_mode * np.exp(0.5 * log_sd_variance)
 gbm_cont = np.column_stack([
     fit_cont.output.observation_parameters,
-    fit_cont.output.observation_noise_sd[:, 0],
+    gbm_sigma_mean,
 ])
 gbm_bin = fit_bin.output.observation_parameters
 gbm_cat = fit_cat.output.observation_parameters
@@ -215,7 +225,8 @@ md("""
 `f_fname = []` and `dim.n = 0`, which is how VBA expresses a static
 (observation-only) model. The priors are set to match the ones used above.
 
-This shells out to MATLAB in batch mode; it takes a couple of minutes.
+This shells out to MATLAB in batch mode. Runtime depends on subject/trial
+counts and startup. For a small execution check, use 2 subjects and 40 trials.
 """)
 
 code("""
@@ -223,14 +234,21 @@ cmd = [
     MATLAB, "-batch",
     f"addpath('{HERE}'); fit_vba('{DATA_MAT}', '{VBA_MAT}', '{VBA_PATH}');",
 ]
-proc = subprocess.run(cmd, capture_output=True, text=True)
-print(proc.stdout[-2000:] or proc.stderr[-2000:])
+# MATLAB background services can inherit captured pipe handles. A file keeps
+# process completion independent of those handles and retains the full log.
+with MATLAB_LOG.open("w") as log:
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log,
+                          stderr=subprocess.STDOUT, check=False)
+print(MATLAB_LOG.read_text()[-2000:])
+proc.check_returncode()  # do not load a stale results file after a failed fit
 """)
 
 code("""
 V = sio.loadmat(VBA_MAT)
 
-vba_cont = np.column_stack([V["mu_cont"], V["sigma_cont"][:, 0]])
+# E[SD] = sqrt(b) Gamma(a-1/2)/Gamma(a), a > 1/2, for Gamma(shape a, rate b)
+# precision. V["sigma_cont"] retains the different 1/sqrt(E[precision]) summary.
+vba_cont = np.column_stack([V["mu_cont"], V["sigma_mean_cont"][:, 0]])
 vba_bin = V["mu_bin"]
 vba_cat = V["mu_cat"]
 
@@ -244,6 +262,11 @@ md("""
 Each panel plots one parameter: GBM Toolbox on the x-axis, VBA on the y-axis,
 one dot per subject. The dashed line is the identity. The annotation gives the
 Pearson correlation `r` across subjects and the mean absolute difference.
+
+The noise column compares the **same posterior functional**, mean SD, under
+GBM's Gaussian log-SD Laplace approximation and VBA's Gamma precision factor.
+GBM's usual `exp(MAP log SD)` and VBA's `1/sqrt(E[precision])` remain distinct
+point summaries; neither is generally the posterior mean SD.
 """)
 
 code("""
@@ -281,7 +304,7 @@ def compare(gbm, vba, truth, names, title):
 
 code("""
 compare(gbm_cont, vba_cont, true_cont,
-        ["intercept", "slope", "noise SD"], "Continuous (Gaussian) outcomes")
+        ["intercept", "slope", "mean SD"], "Continuous (Gaussian) outcomes")
 """)
 
 code("""
@@ -370,8 +393,10 @@ md("""
 GBM Toolbox reports a **Laplace log-evidence**; VBA reports a **variational
 free energy `F`**. Both approximate the same log marginal likelihood, so they
 are expected to track each other across subjects, but they are computed
-differently and the priors on the noise differ, so the absolute values are not
-expected to match.
+differently. Here the driver explicitly matches the Gamma(shape=1, rate=1)
+precision prior. GBM includes the exact transformed prior density and Jacobian
+in a joint MAP/Laplace fit; VBA uses a separate conjugate precision factor.
+Matching priors does not make these approximations or absolute values equal.
 """)
 
 code("""
@@ -396,11 +421,11 @@ md("""
 - The three models are observation-only, so any disagreement is due to the
   inference scheme, not to state filtering.
 - The two toolboxes are expressed differently — logits vs probabilities,
-  integer vs one-hot categorical outcomes, a fixed dummy parameter vs
-  `dim.n = 0` — but describe the same generative model.
+  integer vs one-hot categorical outcomes, omitted evolution vs `dim.n = 0` —
+  but describe the same generative model with explicitly matched priors.
 - With enough trials the MAP/Laplace and Variational-Laplace estimates agree
   closely; the remaining differences are largest where the likelihood is
-  flattest and the prior therefore does most of the work (the noise SD, and
+  flattest and the prior therefore does most of the work (mean noise SD, and
   parameters of rarely-chosen categorical classes).
 
 To re-run with different settings, change `N_SUBJECTS`, `N_TRIALS` or `SEED`

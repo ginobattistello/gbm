@@ -87,6 +87,34 @@ def test_pickled_model_recomputes_its_execution_key():
     assert clone.execution_key == model.execution_key  # module-level callables are shared by reference
 
 
+def test_cloudpickled_notebook_functions_recompute_distinct_execution_keys():
+    try:
+        import cloudpickle
+    except ImportError:
+        from joblib.externals import cloudpickle
+
+    def notebook_model(scale):
+        return StateModel(observation=lambda x, phi, u: scale * phi[0], priors=Priors(observation=GaussianPrior([0.0], [1.0])), observation_covariance=1.0)
+
+    data = {"y": np.array([0.25])}
+    originals = [notebook_model(1.0), notebook_model(2.0)]
+    clones = []
+    for model in originals:
+        model.evaluate([0.5], data)  # populate evaluator and model key caches
+        key = model.execution_key
+        clone = cloudpickle.loads(cloudpickle.dumps(model))
+        assert "execution_key" not in clone.__dict__
+        assert model.__dict__["execution_key"] == key
+        assert clone.execution_key != key
+        clones.append(clone)
+    assert clones[0].execution_key != clones[1].execution_key
+    for scale, clone in zip((1.0, 2.0), clones):
+        run = clone.evaluate([0.5], data)
+        np.testing.assert_array_equal(run["prediction"], [0.5 * scale])
+        expected = -0.5 * (np.log(2 * np.pi) + (0.25 - 0.5 * scale) ** 2)
+        np.testing.assert_allclose(run["loglik"], [expected], rtol=1e-12)
+
+
 def _scaled_observation(x, phi, u_t):
     """Module-level observation, so the model pickles with the standard library."""
     return phi[0] + 0.0 * x[0]

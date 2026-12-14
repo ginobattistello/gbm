@@ -40,6 +40,29 @@ def _check_numeric_finite(value, name: str):
         raise ValueError(f"{name} contains NaN or Inf")
 
 
+def _validate_outcomes(value, family: str, subject: int):
+    """Check real outcome values and trial shapes before casting or tracing."""
+    y = np.asarray(value)
+    if y.ndim == 0 or y.shape[0] == 0:
+        raise ValueError(f"subject {subject}: y must contain at least one trial")
+    if np.iscomplexobj(y):
+        raise TypeError(f"subject {subject}: y must be real-valued")
+    _check_numeric_finite(y, f"subject {subject} y")
+
+    allowed = (1, 2) if family == "gaussian" else (1,)
+    if y.ndim not in allowed:
+        shape = "a vector (trials,) or a (trials, outputs) array" if family == "gaussian" else "a vector with one entry per trial"
+        raise ValueError(f"subject {subject}: {family} outcomes must be {shape}, got shape {y.shape}; fit several subjects as a list of dicts")
+    if y.ndim == 2 and y.shape[1] == 0:
+        raise ValueError(f"subject {subject}: Gaussian y must contain at least one outcome per trial")
+
+    if family == "bernoulli" and not np.all(np.isin(y, [0, 1])):
+        raise ValueError(f"subject {subject}: Bernoulli y must contain only 0 and 1")
+    if family == "categorical" and (not np.all(np.equal(y, np.floor(y))) or np.any(y < 0)):
+        raise ValueError(f"subject {subject}: categorical y must contain non-negative integer labels")
+    return y
+
+
 def _validate_u(u, T: int, subject: int):
     """Check trial inputs have one entry per trial and usable dtypes."""
     if u is None:
@@ -77,21 +100,9 @@ def validate_fit_spec(data, model, config) -> ValidatedSpec:
     for n, subject in enumerate(data):
         if not isinstance(subject, dict) or "y" not in subject:
             raise ValueError(f"subject {n}: each subject must be a dict containing 'y'")
-        y = np.asarray(subject["y"])
-        if y.ndim == 0 or y.shape[0] == 0:
-            raise ValueError(f"subject {n}: y must contain at least one trial")
-        _check_numeric_finite(y, f"subject {n} y")
+        y = _validate_outcomes(subject["y"], model.family, n)
         T = y.shape[0]
         _validate_u(subject.get("u"), T, n)
-
-        if model.family == "bernoulli":
-            yf = np.asarray(y, dtype=float).reshape(-1)
-            if not np.all(np.isin(yf, [0.0, 1.0])):
-                raise ValueError(f"subject {n}: Bernoulli y must contain only 0 and 1")
-        elif model.family == "categorical":
-            yf = np.asarray(y, dtype=float).reshape(-1)
-            if not np.all(np.equal(yf, np.floor(yf))) or np.any(yf < 0):
-                raise ValueError(f"subject {n}: categorical y must contain non-negative integer labels")
 
         x0 = jnp.asarray(model.initial_state)
         u0_host = trial_input(subject.get("u"), 0, T)
@@ -163,7 +174,7 @@ def validate_fit_spec(data, model, config) -> ValidatedSpec:
         context = preflight_objective(model, config, prepared_subjects[0])
     except Exception as exc:
         raise ValueError(
-            "model failed the JAX trace/gradient preflight. Use jax.numpy operations, avoid Python int/float casts of traced values, "
+            "subject 0: model failed the JAX trace/gradient preflight. Use jax.numpy operations, avoid Python int/float casts of traced values, "
             "in-place mutation, data-dependent Python branching, and NumPy inside evolution/observation/covariance callables. "
             f"Original error: {exc}"
         ) from exc

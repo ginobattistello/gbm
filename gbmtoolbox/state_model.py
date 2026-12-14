@@ -13,8 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from .families import get_family
+from .linalg import covariance_valid
 from .optimization import Config
-from .parameters import ParameterLayout, build_parameter_layout
+from .parameters import ParameterLayout, _validate_noise_priors, build_parameter_layout
 from .priors import GammaPrecisionPrior, GaussianPrior, Priors, covariance_matrix
 
 _EVALUATOR_CACHE = {}
@@ -162,6 +163,8 @@ class StateModel:
             raise ValueError("an observation function is required")
         if self.priors is None:
             raise ValueError("priors are required")
+        if not isinstance(self.priors, Priors):
+            raise TypeError("priors must be a Priors instance")
         if self.evolution is None:
             # Observation-only model: the latent state never changes, so the
             # evolution is the identity and there are no evolution parameters.
@@ -191,8 +194,12 @@ class StateModel:
         rmode = _mode(self.observation_covariance)
         if family != "gaussian" and rmode != "none":
             raise ValueError("observation_covariance is only used for Gaussian outcomes")
-        if qmode == "diagonal" and self.process_noise_prior is None:
-            raise ValueError("process_noise_prior is required when process_covariance='diagonal'")
+        _validate_noise_priors(
+            self.process_noise_prior,
+            self.observation_noise_prior,
+            process_estimated=qmode == "diagonal",
+            observation_estimated=family == "gaussian" and rmode in {"none", "diagonal"},
+        )
         if self.observation_dim is not None and int(self.observation_dim) < 1:
             raise ValueError("observation_dim must be >= 1")
         if rmode == "none" and family == "gaussian":
@@ -216,6 +223,12 @@ class StateModel:
     def n_state(self) -> int:
         """Number of latent-state dimensions, taken from ``initial_state``."""
         return int(self.initial_state.size)
+
+    def __getstate__(self):
+        """Serialize portable model state without process-local callable identities."""
+        state = self.__dict__.copy()
+        state.pop("execution_key", None)
+        return state
 
     @property
     def n_theta(self) -> int:
@@ -329,7 +342,10 @@ class StateModel:
         if mode == "diagonal":
             return jnp.diag(jnp.exp(2.0 * rho_q))
         value = self.process_covariance(theta, u_t) if mode == "custom" else self.process_covariance
-        return _expand_covariance_jax(value, self.n_state)
+        matrix = _expand_covariance_jax(value, self.n_state)
+        if mode == "custom":
+            matrix = jnp.where(covariance_valid(matrix, allow_semidefinite=True), matrix, jnp.nan)
+        return matrix
 
     def observation_covariance_jax(self, phi, rho_r, u_t, dim: int):
         """Observation-noise covariance ``R_t`` for one trial (Gaussian only)."""
@@ -339,7 +355,37 @@ class StateModel:
         if mode == "none":
             raise ValueError("Gaussian observation covariance cannot be None")
         value = self.observation_covariance(phi, u_t) if mode == "custom" else self.observation_covariance
-        return _expand_covariance_jax(value, dim)
+        matrix = _expand_covariance_jax(value, dim)
+        if mode == "custom":
+            matrix = jnp.where(covariance_valid(matrix, allow_semidefinite=False), matrix, jnp.nan)
+        return matrix
+
+    def covariance_error(self, parameters, subject_data):
+        """Diagnose a failed covariance evaluation, only on the error path.
+
+        Callables depend on static parameters and trial inputs, so locating the
+        invalid matrix requires no second filter run. Trial indices are zero-based.
+        """
+        custom_q = self.process_covariance_mode == "custom"
+        custom_r = self.family == "gaussian" and self.observation_covariance_mode == "custom"
+        if not (custom_q or custom_r):
+            return None
+        theta, phi, _, _ = self.unpack_parameters(jnp.asarray(parameters))
+        y = np.asarray(subject_data["y"])
+        dim = y.shape[1] if y.ndim == 2 else 1
+        for t in range(y.shape[0]):
+            u_t = trial_input(subject_data.get("u"), t, y.shape[0])
+            u_t = jax.tree_util.tree_map(jnp.asarray, u_t) if u_t is not None else None
+            for name, enabled, function, params, size, psd in (
+                ("process_covariance", custom_q, self.process_covariance, theta, self.n_state, True),
+                ("observation_covariance", custom_r, self.observation_covariance, phi, dim, False),
+            ):
+                if enabled:
+                    try:
+                        covariance_matrix(function(params, u_t), size, name=name, allow_semidefinite=psd)
+                    except (ValueError, TypeError) as exc:
+                        return f"{name} at trial {t}: {exc}"
+        return None
 
     def process_covariance_matrix(self, theta, u_t, rho_q=None) -> np.ndarray:
         """Host-side ``Q_t`` as a NumPy array, for reporting and diagnostics."""
@@ -431,18 +477,14 @@ class StateModel:
                 fixed = np.asarray(self.observation_covariance)
 
                 if fixed.ndim <= 1:
-                    variance = jnp.broadcast_to(
-                        jnp.asarray(fixed), eta.shape
-                    )
+                    variance = jnp.broadcast_to(jnp.asarray(fixed), eta.shape)
                 elif np.all(fixed == np.diag(np.diag(fixed))):
                     variance = jnp.asarray(np.diag(fixed))
                 else:
                     variance = None
 
                 if variance is not None:
-                    return family.diagonal_log_prob(
-                        y, eta, 0.5 * jnp.log(variance)
-                    )
+                    return family.diagonal_log_prob(y, eta, 0.5 * jnp.log(variance))
 
         return family.log_prob(y, eta, R)
 
@@ -512,6 +554,10 @@ class StateModel:
         prepared = prepare_subject_data(subject_data) if prepared_data is None else prepared_data
         out = compiled_evaluator(self, config)(jnp.asarray(parameters, dtype=jnp.float64), prepared)
         host = jax.tree_util.tree_map(lambda z: np.asarray(z), out)
+        if not np.all(np.isfinite(host["loglik"])):
+            error = self.covariance_error(parameters, prepared)
+            if error is not None:
+                raise ValueError(error)
         host["filtering_method"] = "generalized_gaussian_fisher" if self.has_state_uncertainty() else "deterministic"
         pred = host["prediction"]
         if self.family in {"gaussian", "bernoulli"} and pred.ndim == 2 and pred.shape[1] == 1:

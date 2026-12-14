@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from gbmtoolbox import Config, GaussianPrior, Priors, StateModel, individual_fit, observation_noise_prior_from_scale, robust_scale
+from gbmtoolbox import Config, GammaPrecisionPrior, GaussianPrior, Priors, StateModel, individual_fit, observation_noise_prior_from_scale, robust_scale
 
 
 def _obs(x, phi, u_t):
@@ -108,3 +108,43 @@ def test_scale_based_noise_prior_is_conjugate_gamma():
     np.testing.assert_allclose(prior.shape, [5.0, 5.0])
     np.testing.assert_allclose(prior.rate, [45.0, 45.0])
     assert prior.names == ("log_observation_sd[0]", "log_observation_sd[1]")
+
+
+@pytest.mark.parametrize("block", ["evolution", "observation"])
+def test_scientific_parameter_priors_must_be_gaussian(block):
+    kwargs = {"observation": GaussianPrior.empty(), block: GammaPrecisionPrior()}
+    with pytest.raises(TypeError, match="GaussianPrior"):
+        Priors(**kwargs)
+
+
+def test_estimated_process_noise_rejects_gamma_prior_at_construction():
+    with pytest.raises(TypeError, match="process_noise_prior.*GaussianPrior"):
+        StateModel(
+            observation=lambda x, phi, u: x[0],
+            priors=Priors(observation=GaussianPrior.empty()),
+            process_covariance="diagonal",
+            process_noise_prior=GammaPrecisionPrior(),
+            observation_covariance=1.0,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"process_covariance": 1.0, "process_noise_prior": GaussianPrior([0], [1])},
+        {"process_noise_prior": GaussianPrior([0], [1])},
+        {"observation_covariance": 1.0, "observation_noise_prior": GammaPrecisionPrior()},
+        {"observation_covariance": lambda phi, u: 1.0, "observation_noise_prior": GaussianPrior([0], [1])},
+        {"family": "bernoulli", "observation_noise_prior": GammaPrecisionPrior()},
+    ],
+)
+def test_incompatible_noise_priors_are_not_silently_ignored(kwargs):
+    with pytest.raises(ValueError, match="noise_prior requires"):
+        StateModel(observation=lambda x, phi, u: 0.0, priors=Priors(observation=GaussianPrior.empty()), **kwargs)
+
+
+def test_parameter_layout_rejects_unsupported_process_prior_directly():
+    from gbmtoolbox.parameters import build_parameter_layout
+
+    with pytest.raises(TypeError, match="process_noise_prior.*GaussianPrior"):
+        build_parameter_layout(Priors(observation=GaussianPrior.empty()), process_noise_dim=1, process_noise_prior=GammaPrecisionPrior())

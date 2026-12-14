@@ -43,13 +43,14 @@ class HessianDiagnostics:
     not exist.
     """
 
-    eigenvalues: np.ndarray
-    eigenvectors: np.ndarray
+    eigenvalues: np.ndarray | None
+    eigenvectors: np.ndarray | None
     condition_number: float
     posterior_sd: np.ndarray | None
     posterior_correlation: np.ndarray | None
     laplace_valid: bool
     laplace_fragile: bool
+    hessian_available: bool = True
 
 
 @dataclass
@@ -97,6 +98,7 @@ class ObservationNoiseCorrection:
 
     ``inflation_factor`` is ``corrected_sd / residual_sd``; values meaningfully
     above 1 mean parameter-induced prediction uncertainty adds residual energy.
+    Positive/zero is infinity and zero/zero is NaN.
     They do not establish the true observation noise or estimator unbiasedness.
     """
 
@@ -151,7 +153,7 @@ def convergence_diagnostics(fit, subject: int = 0, *, objective_tol=1e-4, parame
             gradient_norm=diag.abs_grad,
         )
     vals = np.asarray([s.log_joint for s in starts], dtype=float)
-    finite = np.isfinite(vals)
+    finite = np.isfinite(vals) & np.asarray([s.objective_valid for s in starts])
     best = np.max(vals[finite])
     agree = finite & (np.abs(vals - best) <= objective_tol * (1.0 + abs(best)))
     endpoints = np.asarray([s.final_parameters for s in starts], dtype=float)
@@ -179,6 +181,8 @@ def convergence_diagnostics(fit, subject: int = 0, *, objective_tol=1e-4, parame
 
 def posterior_hessian_diagnostics(fit, subject: int = 0) -> HessianDiagnostics:
     """Eigen-decompose the observed Hessian and report the Laplace posterior."""
+    if fit.math.hessian[subject] is None:
+        return HessianDiagnostics(None, None, np.nan, None, None, False, False, hessian_available=False)
     H = np.asarray(fit.math.hessian[subject], dtype=float)
     if H.size == 0:
         return HessianDiagnostics(
@@ -225,6 +229,8 @@ def prior_preconditioned_information(fit, subject: int = 0) -> DataInformationSp
     curvature is subtracted to isolate the likelihood.
     """
     free = fit.math.free_mask[subject]
+    if fit.math.hessian[subject] is None:
+        raise ValueError("prior-preconditioned information requires an available observed Hessian")
     Hpost = np.asarray(fit.math.hessian[subject], dtype=float)
     Sigma0 = fit.input.prior_covariance[np.ix_(free, free)]
     if Hpost.size == 0:
@@ -395,7 +401,7 @@ def observation_noise_correction(fit, subject: int = 0) -> ObservationNoiseCorre
     residual_sd = np.sqrt(sse / n_trials)
     corrected_sd = np.sqrt((sse + trace) / n_trials)
     with np.errstate(divide="ignore", invalid="ignore"):
-        inflation = np.divide(corrected_sd, residual_sd, out=np.ones_like(corrected_sd), where=residual_sd > 0)
+        inflation = corrected_sd / residual_sd
 
     return ObservationNoiseCorrection(
         residual_sd=residual_sd,

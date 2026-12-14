@@ -53,16 +53,23 @@ def covariance_matrix(value, dim: int, *, name: str, allow_semidefinite: bool = 
         raise ValueError(f"{name} must be a scalar, vector, or square matrix")
     if not np.all(np.isfinite(cov)):
         raise ValueError(f"{name} must be finite")
-    if not np.allclose(cov, cov.T, rtol=1e-8, atol=1e-10):
+    if np.any(np.diag(cov) < 0):
+        raise ValueError(f"{name} marginal variances must be non-negative")
+    scale = float(np.max(np.abs(cov)))
+    if np.max(np.abs(cov - cov.T)) > 1e-10 * scale:
         raise ValueError(f"{name} must be symmetric")
-    eig = np.linalg.eigvalsh(0.5 * (cov + cov.T))
-    tol = 1e-12 * max(1.0, float(np.max(np.abs(eig))) if eig.size else 1.0)
+    cov = 0.5 * (cov + cov.T)
     if allow_semidefinite:
+        eig = np.linalg.eigvalsh(cov)
+        tol = 1e-12 * float(np.max(np.abs(eig)))
         if np.min(eig) < -tol:
             raise ValueError(f"{name} must be positive semidefinite")
-    elif np.min(eig) <= tol:
-        raise ValueError(f"{name} must be positive definite")
-    return 0.5 * (cov + cov.T)
+    else:
+        try:
+            np.linalg.cholesky(cov)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(f"{name} must be positive definite") from exc
+    return cov
 
 
 @dataclass(frozen=True)
@@ -85,10 +92,10 @@ class GaussianPrior:
         # PSD test, which such a matrix would also fail, with a vaguer message.
         raw = np.asarray(self.covariance, dtype=float)
         if raw.ndim == 2 and raw.shape == (len(mean), len(mean)):
-            for j in np.flatnonzero(np.isclose(np.diag(raw), 0.0, atol=1e-14, rtol=0.0)):
+            for j in np.flatnonzero(np.diag(raw) == 0.0):
                 row = raw[j].copy()
                 row[j] = 0.0
-                if not np.allclose(row, 0.0, atol=1e-12, rtol=0.0):
+                if np.any(row != 0.0):
                     raise ValueError("a zero-variance fixed parameter must have zero cross-covariance")
         cov = covariance_matrix(self.covariance, len(mean), name="prior covariance")
         if self.names is None:
@@ -116,7 +123,7 @@ class GaussianPrior:
     @property
     def fixed_mask(self) -> np.ndarray:
         """True where the marginal variance is zero, i.e. the parameter is fixed."""
-        return np.isclose(np.diag(self.covariance), 0.0, atol=1e-14, rtol=0.0)
+        return np.diag(self.covariance) == 0.0
 
 
 @dataclass(frozen=True)
@@ -230,6 +237,10 @@ class Priors:
         """Require an observation prior; an omitted evolution prior becomes empty."""
         if self.observation is None:
             raise ValueError("an observation prior is required")
+        if not isinstance(self.observation, GaussianPrior):
+            raise TypeError("observation prior must be a GaussianPrior")
+        if self.evolution is not None and not isinstance(self.evolution, GaussianPrior):
+            raise TypeError("evolution prior must be a GaussianPrior")
         if self.evolution is None:
             object.__setattr__(self, "evolution", GaussianPrior.empty())
 

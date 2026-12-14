@@ -11,6 +11,13 @@ from jax.scipy.special import logsumexp
 from .linalg import logdet_spd, solve_spd
 
 
+def _gaussian_residual(y, eta):
+    """Form residuals in a common floating dtype without truncating outcomes."""
+    yv, mean = jnp.atleast_1d(y), jnp.atleast_1d(eta)
+    dtype = jnp.result_type(yv, mean, float)
+    return yv.astype(dtype) - mean.astype(dtype)
+
+
 @dataclass(frozen=True)
 class FamilyOps:
     """Likelihood primitives for one outcome distribution.
@@ -33,7 +40,8 @@ class FamilyOps:
 
         This is what a fit reports as its trial-wise prediction, so Bernoulli
         and categorical predictions come back as probabilities even though the
-        model works in logits.
+        model works in logits. It is conditional on ``eta``; evaluating at a
+        predicted state mean does not marginalize over state uncertainty.
         """
         eta = jnp.atleast_1d(eta)
         if self.name == "gaussian":
@@ -54,8 +62,7 @@ class FamilyOps:
         """
         eta = jnp.atleast_1d(eta)
         if self.name == "gaussian":
-            yv = jnp.atleast_1d(y).astype(eta.dtype)
-            delta = yv - eta
+            delta = _gaussian_residual(y, eta)
             R = observation_covariance
             d = eta.shape[0]
             quad = delta @ solve_spd(R, delta)
@@ -77,8 +84,7 @@ class FamilyOps:
         """
         eta = jnp.atleast_1d(eta)
         if self.name == "gaussian":
-            yv = jnp.atleast_1d(y).astype(eta.dtype)
-            return solve_spd(observation_covariance, yv - eta)
+            return solve_spd(observation_covariance, _gaussian_residual(y, eta))
         if self.name == "bernoulli":
             yv = jnp.atleast_1d(y).astype(eta.dtype)
             return yv - jax.nn.sigmoid(eta)
@@ -90,8 +96,7 @@ class FamilyOps:
 
     def diagonal_log_prob(self, y, eta, log_sd):
         """Normalized independent Gaussian density, without dense algebra."""
-        eta = jnp.atleast_1d(eta)
-        residual = jnp.atleast_1d(y).astype(eta.dtype) - eta
+        residual = _gaussian_residual(y, eta)
         return -0.5 * jnp.sum(jnp.log(2.0 * jnp.pi) + 2.0 * log_sd + residual**2 * jnp.exp(-2.0 * log_sd))
 
     def fisher(self, eta, observation_covariance=None):

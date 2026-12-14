@@ -70,12 +70,13 @@ def _generalized_update(model, family, m_pred, P_pred, phi, rho_r, u_t, y_t, *, 
     s0 = jnp.zeros((n,), dtype=m_pred.dtype)
     s, converged, n_iter = jax.lax.fori_loop(0, max_iter, body, (s0, jnp.array(False), jnp.array(0, dtype=jnp.int32)))
     x_mode, eta_mode, H, _ = terms(s)
-    matrix = (1.0 + jitter) * eye + P_pred @ H
+    matrix = eye + P_pred @ H
     P_filt = symmetrize(jnp.linalg.solve(matrix, P_pred))
     sign, logdet = jnp.linalg.slogdet(matrix)
     logdet = jnp.where(sign > 0, logdet, jnp.nan)
     ll_mode = family.log_prob(y_t, eta_mode)
     log_predictive = ll_mode - 0.5 * (s @ P_pred @ s) - 0.5 * logdet
+    log_predictive = jnp.where(jnp.all(jnp.isfinite(P_filt)), log_predictive, jnp.nan)
 
     # One-step-ahead response prediction is evaluated at the predicted state.
     prediction = family.mean(eta_pred)
@@ -114,6 +115,8 @@ def nonlinear_state_filter_jax(model, parameters, prepared_data, *, max_update_i
         F = jax.jacfwd(transition)(m_filt)
         next_mean = transition(m_filt)
         Q = model.process_covariance_jax(theta, rho_q, u_t)
+        if model.process_covariance_mode == "custom":
+            ll = jnp.where(jnp.all(jnp.isfinite(Q)), ll, jnp.nan)
         next_cov = symmetrize(F @ P_filt @ F.T + Q)
         outputs = (m_filt, P_filt, m_pred, P_pred, prediction, ll, n_iter, converged)
         return (next_mean, next_cov), outputs

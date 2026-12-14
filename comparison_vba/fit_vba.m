@@ -42,10 +42,14 @@ dim_c = struct('n', 0, 'n_theta', 0, 'n_phi', 2);
 
 mu_cont    = zeros(n_subjects, 2);
 var_cont   = zeros(n_subjects, 2);
-sigma_cont = zeros(n_subjects, 1);   % posterior mean of the noise SD
+sigma_cont = zeros(n_subjects, 1);   % 1/sqrt(E[precision]), not E[SD]
+sigma_mean_cont = zeros(n_subjects, 1); % E[SD] under Gamma precision posterior
+a_sigma_cont = zeros(n_subjects, 1);
+b_sigma_cont = zeros(n_subjects, 1);
 F_cont     = zeros(n_subjects, 1);
 
 for i = 1:n_subjects
+    fprintf('continuous subject %d/%d\n', i, n_subjects);
     y = S.cont_y(i, :);              % 1 x T
     u = S.cont_u(i, :);              % 1 x T  (the regressor s)
 
@@ -54,14 +58,26 @@ for i = 1:n_subjects
     % Match the notebook's N(0,1) prior on the two observation parameters.
     options.priors.muPhi    = zeros(2, 1);
     options.priors.SigmaPhi = eye(2);
+    % Explicit Gamma(shape=1, rate=1) observation-precision prior, matching GBM.
+    options.priors.a_sigma = 1;
+    options.priors.b_sigma = 1;
 
     [posterior, out] = VBA_NLStateSpaceModel(y, u, [], @g_linear, dim_c, options);
 
     mu_cont(i, :)  = posterior.muPhi(:)';
     var_cont(i, :) = diag(posterior.SigmaPhi)';
     % VBA estimates the measurement *precision* sigma with a Gamma
-    % posterior: E[sigma] = a/b. Convert to an SD to compare with GBM.
+    % posterior: E[precision] = a/b. Keep this point summary distinct from
+    % both E[SD] and GBM's exp(MAP log SD).
     sigma_cont(i)  = sqrt(posterior.b_sigma / posterior.a_sigma);
+    a_sigma_cont(i) = posterior.a_sigma;
+    b_sigma_cont(i) = posterior.b_sigma;
+    if posterior.a_sigma > 0.5
+        sigma_mean_cont(i) = exp(0.5 * log(posterior.b_sigma) ...
+            + gammaln(posterior.a_sigma - 0.5) - gammaln(posterior.a_sigma));
+    else
+        sigma_mean_cont(i) = Inf; % the posterior mean SD diverges
+    end
     F_cont(i)      = out.F;
 end
 
@@ -73,6 +89,7 @@ var_bin = zeros(n_subjects, 2);
 F_bin   = zeros(n_subjects, 1);
 
 for i = 1:n_subjects
+    fprintf('binary subject %d/%d\n', i, n_subjects);
     y = S.bin_y(i, :);               % 1 x T, values in {0,1}
     u = S.bin_u(i, :);
 
@@ -98,6 +115,7 @@ var_cat = zeros(n_subjects, 4);
 F_cat   = zeros(n_subjects, 1);
 
 for i = 1:n_subjects
+    fprintf('categorical subject %d/%d\n', i, n_subjects);
     % VBA expects categorical outcomes one-hot coded as K x T.
     y = squeeze(S.cat_y(i, :, :));   % 3 x T
     u = S.cat_u(i, :);
@@ -114,7 +132,8 @@ for i = 1:n_subjects
     F_cat(i)      = out.F;
 end
 
-save(out_file, 'mu_cont', 'var_cont', 'sigma_cont', 'F_cont', ...
+save(out_file, 'mu_cont', 'var_cont', 'sigma_cont', 'sigma_mean_cont', ...
+               'a_sigma_cont', 'b_sigma_cont', 'F_cont', ...
                'mu_bin',  'var_bin',  'F_bin', ...
                'mu_cat',  'var_cat',  'F_cat', '-v7');
 fprintf('VBA fits written to %s\n', out_file);

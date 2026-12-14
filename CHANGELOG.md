@@ -3,6 +3,74 @@
 
 ## Unreleased (0.2.0.dev0)
 
+### Review corrections (2026-12-11–14)
+
+- The VBA comparison explicitly sets the Gamma precision prior, distinguishes
+  transformed noise point summaries, and compares posterior mean SD under both
+  approximations. Evidence descriptions agree with the driver; failed MATLAB
+  calls stop before stale outputs can be loaded. The notebook is regenerated.
+  MATLAB output is captured in a log file to avoid inherited-pipe hangs; the
+  complete 20-subject comparison and plots were re-executed successfully.
+- Tutorial 04 uses current hierarchical API names. Tutorial 07 labels its
+  fixed-reward replications as predictive replay and explains their scope.
+- Import-time compilation-cache setup checks optional JAX features and
+  preserves a user-selected cache directory. Older supported JAX versions
+  do not need modern cache settings to import GBM.
+- Residual inflation reports infinity for positive/zero and NaN for zero/zero,
+  rather than reporting no inflation when residual scale is zero.
+- Model serialization drops cached execution keys without mutating the source
+  model, so notebook functions recompute callable identities after unpickling.
+- All-fixed and parameter-free fits support propagated uncertainty and plotting.
+  Degenerate posterior draws repeat fixed parameters; parameter-induced state
+  SD is exactly zero and zero-column search paths have no legend.
+- Predictions retain their existing values and identify `prediction_method`.
+  Filtered responses and plots are labeled as responses at the predicted
+  state mean, rather than marginal predictive probabilities.
+- Hierarchical fitting requires a nonempty sequence of subject dictionaries
+  and verifies subject counts, finite evidence and posterior availability
+  before assigning evidence or updating group priors.
+- Scientific and estimated process-noise priors require `GaussianPrior`.
+  Estimated Gaussian observation noise still supports Gaussian log-SD or exact
+  Gamma precision priors. Incompatible supplied noise priors now raise instead
+  of being ignored or silently approximated by a different distribution.
+- BMS defaults to `method="auto"`: binary model, marginal-family and group
+  frequency analyses use quadrature independently of auxiliary VB summaries.
+  Explicit variational mode remains available. Integrated results have no
+  Dirichlet `posterior_parameters`; moments/counts and numerical method are
+  reported separately. Partial summaries are identified and unavailable
+  auxiliary reports cannot prevent a completed exact comparison.
+- A Hessian exception or nonfinite curvature retains a validated MAP and its
+  predictions, with Hessian/covariance `None`, evidence `NaN` and a diagnostic
+  reason. Hessian diagnostics handle unavailable curvature before decomposing it.
+- Fixed prior means must satisfy their search bounds. An actively constrained
+  mode with an outward-improving gradient retains MAP predictions but has no
+  ordinary unconstrained Laplace covariance/evidence; diagnostics explain why.
+- Fits retain trial convergence flags, iterations and failed indices from the
+  MAP filter evaluation in `math.filter_diagnostics`. Summaries expose inner
+  failures separately from optimizer and Laplace status without rerunning it.
+- Discrete filter jitter stabilizes iterative steps only. Reported covariance
+  and evidence determinants use the unshifted matrix, so invisible state
+  dimensions do not add information or change scores.
+- Callable Q/R matrices are validated throughout scoring, including final
+  process transitions. Invalid candidates cannot win a restart; failures name
+  the subject, covariance and trial. Singular Q remains supported and the
+  validity checks do not differentiate covariance eigendecompositions.
+- Fixed-parameter masks and zero-noise sampling shortcuts use exact zero.
+  Covariance validation rejects negative marginal variances, checks strict PD
+  by Cholesky and uses scale-relative PSD/symmetry tolerances.
+- Restart success, selection and gradient diagnostics use the true objective
+  components and gradient rather than SciPy's finite penalty summaries.
+  Per-start `optimizer_success` retains SciPy's status; `objective_valid`
+  identifies valid endpoints. Every all-fixed subject must have a finite
+  score; all-invalid restart runs fail clearly.
+- Gaussian dense and diagonal likelihoods and scores preserve fractional
+  outcomes when observation functions return integer means, and preserve the
+  common floating precision of the mean and response.
+- Outcome validation applies the same shape rules to raw arrays and subject
+  dictionaries: discrete responses require `(T,)`, Gaussian responses require
+  `(T,)` or `(T, D)` with `D >= 1`, and complex responses are rejected before
+  casting. Discrete column arrays `(T, 1)` must be explicitly flattened.
+
 ### Parallel subject fitting (2026-10-13)
 
 - `Config(n_jobs=...)` fits subjects in worker processes (`1`, the default, is

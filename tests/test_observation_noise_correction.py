@@ -184,14 +184,28 @@ def test_residual_energy_matches_exact_gaussian_posterior():
     """Known R gives an exact posterior reference, including prior shrinkage."""
     X = np.column_stack([np.ones(12), np.linspace(-1, 1, 12)])
     y = X @ np.array([0.4, 0.8]) + np.sin(np.arange(12)) * 0.2
-    model = StateModel(
-        observation=lambda x, phi, u: u @ phi,
-        priors=Priors(observation=GaussianPrior([0., 0.], [2., 2.])),
-        observation_covariance=0.25,
-    )
+    model = StateModel(observation=lambda x, phi, u: u @ phi, priors=Priors(observation=GaussianPrior([0.0, 0.0], [2.0, 2.0])), observation_covariance=0.25)
     fit = individual_fit(y, model, u=X, config=Config(num_init=1, verbose=False))
     exact_cov = np.linalg.inv(4 * X.T @ X + np.eye(2) / 2)
     exact_mean = exact_cov @ (4 * X.T @ y)
-    expected_energy = np.sum((y - X @ exact_mean)**2) + np.trace(X @ exact_cov @ X.T)
+    expected_energy = np.sum((y - X @ exact_mean) ** 2) + np.trace(X @ exact_cov @ X.T)
     diagnostic = observation_noise_correction(fit)
-    assert diagnostic.corrected_sd[0]**2 == pytest.approx(expected_energy / len(y), rel=1e-6)
+    assert diagnostic.corrected_sd[0] ** 2 == pytest.approx(expected_energy / len(y), rel=1e-6)
+
+
+@pytest.mark.parametrize("prediction_depends_on_parameter", [False, True])
+def test_inflation_at_zero_residual_scale_has_defined_edge_cases(prediction_depends_on_parameter):
+    model = StateModel(
+        observation=lambda x, phi, u: phi[0] if prediction_depends_on_parameter else 0.0 * phi[0],
+        priors=Priors(observation=GaussianPrior([0.0], [1.0])),
+        observation_covariance=1.0,
+    )
+    fit = individual_fit(np.zeros(4), model, config=Config(num_init=1, verbose=False))
+    diagnostic = observation_noise_correction(fit)
+    assert diagnostic.residual_sd[0] == 0.0
+    if prediction_depends_on_parameter:
+        assert diagnostic.corrected_sd[0] == pytest.approx(np.sqrt(0.2))
+        assert np.isposinf(diagnostic.inflation_factor[0])
+    else:
+        assert diagnostic.corrected_sd[0] == 0.0
+        assert np.isnan(diagnostic.inflation_factor[0])

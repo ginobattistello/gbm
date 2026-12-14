@@ -98,8 +98,10 @@ class FitOutput:
     ``parameters`` is the full fitted vector; the ``*_parameters`` fields are
     views of its blocks, and the ``*_sd`` fields are the noise parameters
     exponentiated back to standard deviations. ``prediction`` holds trial-wise
-    expected outcomes -- probabilities for Bernoulli and categorical families,
-    not logits.
+    responses at the MAP parameters and predicted state mean (or deterministic
+    state), identified by ``prediction_method``. Discrete responses are
+    probabilities, not logits; filtered responses do not integrate state
+    uncertainty.
     """
 
     parameters: np.ndarray
@@ -112,13 +114,39 @@ class FitOutput:
     log_evidence: np.ndarray
     latent: list[dict]
     prediction: list[np.ndarray]
+    prediction_method: str = "response_at_deterministic_state"
+
+
+@dataclass
+class FilterDiagnostics:
+    """MAP inner-update status, separate from static optimizer/Laplace status.
+
+    Trial indices are zero-based. Flags and iteration counts come from the
+    existing MAP evaluation; no additional filter execution is required.
+    """
+
+    update_converged: np.ndarray
+    update_iterations: np.ndarray
+    unconverged_trials: tuple[int, ...]
+
+    @property
+    def n_unconverged(self) -> int:
+        """Number of trials whose inner state update did not converge."""
+        return len(self.unconverged_trials)
+
+    @property
+    def converged(self) -> bool:
+        """Whether every trial's inner update converged."""
+        return self.n_unconverged == 0
 
 
 @dataclass
 class FitMath:
     """Quantities behind the estimates: densities, curvature and diagnostics.
 
-    ``hessian`` lives in each subject's free space, selected by ``free_mask``.
+    ``hessian`` lives in each subject's free space, selected by ``free_mask``;
+    it is ``None`` if curvature evaluation failed, or an empty matrix for a
+    valid fit with no free parameters.
     ``covariance`` is embedded back into the full parameter vector, with zero
     rows and columns for fixed parameters, and is ``None`` where the Laplace
     approximation was rejected.
@@ -127,10 +155,11 @@ class FitMath:
     log_likelihood: np.ndarray
     log_prior: np.ndarray
     log_joint: np.ndarray
-    hessian: list[np.ndarray]
+    hessian: list[np.ndarray | None]
     covariance: list[np.ndarray | None]
     diagnostics: list[OptimizationDiagnostics]
     free_mask: list[np.ndarray]
+    filter_diagnostics: list[FilterDiagnostics | None] = field(default_factory=list)
 
 
 @dataclass
@@ -232,8 +261,10 @@ def _sample_static_posterior(opt: OptimizationResult, model, n_samples: int, rng
     """Draw static parameters from the Laplace posterior."""
     if not opt.diagnostics.laplace_valid or opt.covariance is None:
         raise ValueError("propagated latent uncertainty requires a valid Laplace posterior")
-    free_draws = rng.multivariate_normal(opt.free_parameters, opt.covariance, size=n_samples)
     draws = np.tile(model.parameter_layout.mean, (n_samples, 1))
+    if opt.free_parameters.size == 0:
+        return draws
+    free_draws = rng.multivariate_normal(opt.free_parameters, opt.covariance, size=n_samples)
     draws[:, opt.free_mask] = free_draws
     return draws
 
@@ -250,10 +281,15 @@ def _latent_propagated(opt, model, subject_data, config, rng, *, prepared_data=N
     if opt.diagnostics.laplace_fragile:
         warnings.warn("Laplace posterior is numerically fragile; propagated latent uncertainty may be sensitive.", RuntimeWarning, stacklevel=3)
     draws = _sample_static_posterior(opt, model, config.latent_samples, rng)
-    prepared = prepare_subject_data(subject_data) if prepared_data is None else prepared_data
-    propagate = _compiled_propagation(model, config)
-    samples = np.asarray(propagate(jnp.asarray(draws, dtype=jnp.float64), prepared), dtype=float)
-    mean = np.mean(samples, axis=0)
+    if opt.free_parameters.size == 0:
+        run = run_map if run_map is not None else model.evaluate(opt.parameters, subject_data, config=config, prepared_data=prepared_data)
+        mean = np.asarray(run["states"], dtype=float).copy()
+        samples = np.broadcast_to(mean, (config.latent_samples, *mean.shape))
+    else:
+        prepared = prepare_subject_data(subject_data) if prepared_data is None else prepared_data
+        propagate = _compiled_propagation(model, config)
+        samples = np.asarray(propagate(jnp.asarray(draws, dtype=jnp.float64), prepared), dtype=float)
+        mean = np.mean(samples, axis=0)
     centered = samples - mean[None, :, :]
     cov = np.einsum("sti,stj->tij", centered, centered) / (samples.shape[0] - 1)
     sd = np.sqrt(np.maximum(np.diagonal(cov, axis1=1, axis2=2), 0.0))
@@ -276,7 +312,7 @@ def _latent_propagated(opt, model, subject_data, config, rng, *, prepared_data=N
     }
 
 
-def _subject_list(data, u, family: str) -> list:
+def _subject_list(data, u) -> list:
     """Normalise ``individual_fit`` input to a list of ``{"y", "u"}`` subject dicts.
 
     A list or tuple containing dicts is the multi-subject form and is returned
@@ -284,6 +320,7 @@ def _subject_list(data, u, family: str) -> list:
     per trial (or, for a multivariate Gaussian, a ``(trials, outputs)`` array),
     paired with ``u``. Stacked subjects are rejected rather than guessed at,
     because a 2-D array cannot say whether its rows are subjects or trials.
+    Outcome shapes and values are checked centrally by subject validation.
     """
     if isinstance(data, (list, tuple)) and any(isinstance(item, dict) for item in data):
         if u is not None:
@@ -294,29 +331,34 @@ def _subject_list(data, u, family: str) -> list:
     y = np.asarray(data)
     if isinstance(data, (list, tuple)) and y.ndim != 1:
         raise ValueError("pass several subjects as a list of {'y': ..., 'u': ...} dicts, or one subject's outcomes as a single vector")
-    allowed = (1, 2) if family == "gaussian" else (1,)
-    if y.ndim not in allowed:
-        shape = "a vector (trials,) or a (trials, outputs) array" if family == "gaussian" else "a vector with one entry per trial"
-        raise ValueError(f"a single subject's {family} outcomes must be {shape}, got shape {y.shape}; fit several subjects as a list of dicts")
     return [{"y": y, "u": u}]
 
 
-def _fit_subject(subject, model, config, seed, *, prepared=None, objective_context=None):
+def _fit_subject(subject, model, config, seed, *, prepared=None, objective_context=None, subject_index=None):
     """MAP/Laplace fit, MAP prediction and latent report for one subject.
 
     ``seed`` is the subject's own ``SeedSequence``; it is split into separate
-    optimizer and latent-uncertainty streams, so a subject's result does not
-    depend on which other subjects are fitted, in what order, or in which
-    process.
+    optimizer and latent-uncertainty streams. Streams follow subject list
+    position and are independent of worker assignment; reordering subjects
+    changes the streams assigned to them.
     """
     subject_started = perf_counter()
     prepared = prepare_subject_data(subject) if prepared is None else prepared
     fit_seed, latent_seed = seed.spawn(2)
     fit_rng = np.random.default_rng(fit_seed)
     latent_rng = np.random.default_rng(latent_seed)
-    opt = optimize_map(subject, model, config, rng=fit_rng, prepared_data=prepared, objective_context=objective_context)
+    try:
+        opt = optimize_map(subject, model, config, rng=fit_rng, prepared_data=prepared, objective_context=objective_context)
+    except (ValueError, FloatingPointError, RuntimeError) as exc:
+        if subject_index is None:
+            raise
+        raise type(exc)(f"subject {subject_index}: {exc}") from exc
     prediction_started = perf_counter()
     run_map = model.evaluate(opt.parameters, subject, config=config, prepared_data=prepared)
+    inner = None
+    if "update_converged" in run_map:
+        flags = np.asarray(run_map["update_converged"], dtype=bool).copy()
+        inner = FilterDiagnostics(flags, np.asarray(run_map["update_iterations"], dtype=int).copy(), tuple(int(t) for t in np.flatnonzero(~flags)))
     prediction = np.asarray(run_map["prediction"], dtype=float)
     opt.diagnostics.timings["prediction"] = perf_counter() - prediction_started
     latent_started = perf_counter()
@@ -328,7 +370,7 @@ def _fit_subject(subject, model, config, seed, *, prepared=None, objective_conte
         latent = _latent_none(run_map, model)
     opt.diagnostics.timings["latent_uncertainty"] = perf_counter() - latent_started
     opt.diagnostics.timings["subject_total"] = perf_counter() - subject_started
-    return opt, prediction, latent
+    return opt, prediction, latent, inner
 
 
 def _resolve_workers(n_jobs: int, n_subjects: int) -> int:
@@ -351,7 +393,7 @@ def _clear_compiled_caches():
     _PROPAGATION_CACHE.clear()
 
 
-def _fit_subject_batch(subjects, model, config, seeds):
+def _fit_subject_batch(subjects, model, config, seeds, indices):
     """Worker task: fit several subjects with one copy of the model.
 
     Sending a batch rather than one subject per task means the model is
@@ -359,7 +401,7 @@ def _fit_subject_batch(subjects, model, config, seeds):
     per subject.
     """
     _clear_compiled_caches()
-    return [_fit_subject(subject, model, config, seed) for subject, seed in zip(subjects, seeds)]
+    return [_fit_subject(subject, model, config, seed, subject_index=index) for subject, seed, index in zip(subjects, seeds, indices)]
 
 
 def _fit_subjects_parallel(data, model, config, seeds, n_workers):
@@ -374,7 +416,7 @@ def _fit_subjects_parallel(data, model, config, seeds, n_workers):
 
     batches = [list(range(k, len(data), n_workers)) for k in range(n_workers)]
     outputs = Parallel(n_jobs=n_workers, backend="loky")(
-        delayed(_fit_subject_batch)([data[n] for n in batch], model, config, [seeds[n] for n in batch]) for batch in batches
+        delayed(_fit_subject_batch)([data[n] for n in batch], model, config, [seeds[n] for n in batch], batch) for batch in batches
     )
     results = [None] * len(data)
     for batch, output in zip(batches, outputs):
@@ -400,7 +442,7 @@ def individual_fit(data, model, *, u=None, config: Config | None = None) -> FitR
     fit_started = perf_counter()
     if config is None:
         config = Config()
-    data = _subject_list(data, u, model.family)
+    data = _subject_list(data, u)
     validated = validate_fit_spec(data, model, config)
     # Stable, separate streams: uncertainty draws must not change MAP starts
     # for subsequent subjects. Adding subjects at the end preserves earlier ones.
@@ -415,6 +457,7 @@ def individual_fit(data, model, *, u=None, config: Config | None = None) -> FitR
                 subject_seeds[n],
                 prepared=validated.prepared_subjects[n],
                 objective_context=validated.objective_context if n == 0 else None,
+                subject_index=n,
             )
             for n, subject in enumerate(data)
         ]
@@ -423,11 +466,15 @@ def individual_fit(data, model, *, u=None, config: Config | None = None) -> FitR
     opts = [r[0] for r in results]
     predictions = [r[1] for r in results]
     latent = [r[2] for r in results]
+    filter_diagnostics = [r[3] for r in results]
     if config.verbose:
         for n, opt in enumerate(opts):
             status = "valid" if opt.diagnostics.laplace_valid else "INVALID"
             frag = " (fragile)" if opt.diagnostics.laplace_fragile else ""
             print(f"Subject {n + 1:02d}: log joint={opt.log_joint:.3f}, Laplace={status}{frag}")
+            inner = filter_diagnostics[n]
+            if inner is not None and not inner.converged:
+                print(f"  WARNING: inner filter did not converge at trials {inner.unconverged_trials}")
 
     parameters = np.vstack([o.parameters for o in opts])
     layout = model.parameter_layout
@@ -460,6 +507,7 @@ def individual_fit(data, model, *, u=None, config: Config | None = None) -> FitR
             log_evidence=np.asarray([o.log_evidence for o in opts], dtype=float),
             latent=latent,
             prediction=predictions,
+            prediction_method="response_at_predicted_state_mean" if model.has_state_uncertainty() else "response_at_deterministic_state",
         ),
         math=FitMath(
             log_likelihood=np.asarray([o.log_likelihood for o in opts], dtype=float),
@@ -469,6 +517,7 @@ def individual_fit(data, model, *, u=None, config: Config | None = None) -> FitR
             covariance=[_full_covariance(o, model.n_parameters) for o in opts],
             diagnostics=[o.diagnostics for o in opts],
             free_mask=[o.free_mask for o in opts],
+            filter_diagnostics=filter_diagnostics,
         ),
         profile=FitProfile(datetime=datetime.now().isoformat(timespec="seconds"), config=config, timings={**validated.timings}),
         model=model,

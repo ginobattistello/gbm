@@ -2,7 +2,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from gbmtoolbox import Config, GaussianPrior, Priors, StateModel
+from gbmtoolbox import Config, GaussianPrior, Priors, StateModel, individual_fit
 from gbmtoolbox.validation import validate_fit_spec
 
 
@@ -94,20 +94,78 @@ def test_latent_sampling_settings_discarded_when_not_propagated():
 @pytest.mark.parametrize("dim", [1, 2])
 def test_estimated_noise_dimension_uses_resolved_layout(dim):
     """Both scalar and multivariate default-noise fits pass preflight."""
-    model = StateModel(
-        observation=lambda x, phi, u: jnp.zeros(dim),
-        priors=Priors(observation=GaussianPrior.empty()),
-        observation_dim=dim,
-    )
+    model = StateModel(observation=lambda x, phi, u: jnp.zeros(dim), priors=Priors(observation=GaussianPrior.empty()), observation_dim=dim)
     y = np.zeros((3, dim))
     spec = validate_fit_spec([{"y": y}], model, Config(verbose=False))
     assert spec.n_parameters == dim
 
 
 def test_estimated_noise_dimension_mismatch_has_actionable_error():
-    model = StateModel(
-        observation=lambda x, phi, u: jnp.zeros(2),
-        priors=Priors(observation=GaussianPrior.empty()),
-    )
+    model = StateModel(observation=lambda x, phi, u: jnp.zeros(2), priors=Priors(observation=GaussianPrior.empty()))
     with pytest.raises(ValueError, match="set observation_dim=2"):
         validate_fit_spec([{"y": np.zeros((3, 2))}], model, Config(verbose=False))
+
+
+def _constant_outcome_model(family, dimension=1):
+    """Fixed predictions isolate outcome validation from model fitting."""
+    return StateModel(
+        observation=lambda x, phi, u: jnp.zeros(2 if family == "categorical" else dimension),
+        family=family,
+        priors=Priors(observation=GaussianPrior.empty()),
+        observation_covariance=1.0 if family == "gaussian" else None,
+    )
+
+
+@pytest.mark.parametrize("family", ["bernoulli", "categorical"])
+@pytest.mark.parametrize("shape", [(2, 2), (2, 1), (2, 1, 1)])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "subject_dict"])
+def test_discrete_outcome_shape_is_checked_in_every_input_form(family, shape, wrapped):
+    model = _constant_outcome_model(family)
+    y = np.zeros(shape, dtype=int)
+    data = [{"y": y}] if wrapped else y
+    with pytest.raises(ValueError, match="one entry per trial"):
+        individual_fit(data, model, config=Config(verbose=False))
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "subject_dict"])
+def test_gaussian_trailing_outcome_dimensions_are_rejected(wrapped):
+    y = np.zeros((2, 1, 1))
+    data = [{"y": y}] if wrapped else y
+    with pytest.raises(ValueError, match="outcomes must be"):
+        individual_fit(data, _constant_outcome_model("gaussian"), config=Config(verbose=False))
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "subject_dict"])
+def test_gaussian_empty_outcome_dimension_is_rejected(wrapped):
+    y = np.zeros((2, 0))
+    data = [{"y": y}] if wrapped else y
+    with pytest.raises(ValueError, match="at least one outcome per trial"):
+        individual_fit(data, _constant_outcome_model("gaussian"), config=Config(verbose=False))
+
+
+@pytest.mark.parametrize("family", ["bernoulli", "categorical", "gaussian"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "subject_dict"])
+def test_complex_outcomes_are_rejected_before_casting(family, wrapped):
+    # Even a complex array with zero imaginary parts is outside the contract.
+    y = np.array([0, 1], dtype=complex)
+    data = [{"y": y}] if wrapped else y
+    with pytest.raises(TypeError, match="y must be real-valued"):
+        individual_fit(data, _constant_outcome_model(family), config=Config(verbose=False))
+
+
+@pytest.mark.parametrize("family,shape", [("bernoulli", (2,)), ("categorical", (2,)), ("gaussian", (2,)), ("gaussian", (2, 1)), ("gaussian", (2, 2))])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["array", "subject_dict"])
+def test_supported_outcome_shapes_still_fit(family, shape, wrapped):
+    y = np.zeros(shape)
+    data = [{"y": y}] if wrapped else y
+    dimension = shape[1] if len(shape) == 2 else 1
+    fit = individual_fit(data, _constant_outcome_model(family, dimension), config=Config(verbose=False))
+    expected = -np.prod(shape) * 0.5 * np.log(2 * np.pi) if family == "gaussian" else -shape[0] * np.log(2)
+    np.testing.assert_allclose(fit.math.log_likelihood, [expected], rtol=1e-12)
+    np.testing.assert_array_equal(fit.data[0]["y"], y)
+
+
+def test_outcome_shape_error_identifies_the_subject():
+    data = [{"y": np.zeros(2)}, {"y": np.zeros((2, 2))}]
+    with pytest.raises(ValueError, match="subject 1:.*one entry per trial"):
+        validate_fit_spec(data, _constant_outcome_model("bernoulli"), Config(verbose=False))

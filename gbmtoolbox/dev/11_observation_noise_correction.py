@@ -6,6 +6,7 @@ OLS residual SD and its one-step correction using the chi-square law. The
 second calculation is an analytic limiting illustration, not validation of
 noise recovery under the default Gamma prior.
 """
+
 import numpy as np
 from scipy.special import gammaln
 
@@ -52,9 +53,11 @@ def main():
         assert max(residual_z, corrected_z) < 5
         # One-step variance remains biased; this is deliberately not an
         # assertion that corrected SD has mean 1.
-        print(f"T={T}, p={p}: energy error={error:.3g}; "
-              f"exact E[residual SD]={mean_sd:.6f}; E[one-step SD]={mean_sd * factor:.6f}; "
-              f"E[one-step variance]={1 - (p/T)**2:.6f}; MC z={max(residual_z, corrected_z):.3f}")
+        print(
+            f"T={T}, p={p}: energy error={error:.3g}; "
+            f"exact E[residual SD]={mean_sd:.6f}; E[one-step SD]={mean_sd * factor:.6f}; "
+            f"E[one-step variance]={1 - (p / T) ** 2:.6f}; MC z={max(residual_z, corrected_z):.3f}"
+        )
     print(f"PASS: maximum posterior residual-energy error={worst_energy_error:.3g}; MC z={worst_z:.3f}")
 
 

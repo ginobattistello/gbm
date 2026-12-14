@@ -251,7 +251,9 @@ def test_uninformative_rows_do_not_invent_counts_or_group_evidence():
     varied = np.array([[1.0, 0.0], [0.0, 2.0]])
     a = bms(varied, n_samples=1)
     b = bms(np.vstack([varied, np.ones((5, 2)) * 10]), n_samples=1)
-    np.testing.assert_allclose(a.posterior_parameters, b.posterior_parameters, atol=1e-14)
+    assert a.posterior_parameters is b.posterior_parameters is None
+    np.testing.assert_allclose(a.expected_counts, b.expected_counts, atol=1e-14)
+    np.testing.assert_allclose(a.frequency_variance, b.frequency_variance, atol=1e-14)
     assert b.log_evidence == pytest.approx(a.log_evidence + 50, abs=1e-12)
 
 
@@ -306,7 +308,7 @@ def test_exact_family_inference_is_invariant_to_model_duplication():
 
 
 def test_current_defaults_distinguish_aggregate_reports_and_model_group_odds():
-    L = np.array([[0.01, 0., 0.], [-0.02, 0., 0.]])
+    L = np.array([[0.01, 0.0, 0.0], [-0.02, 0.0, 0.0]])
     parts = [[0], [1, 2]]
     family = bms(L, families=parts, n_samples=10)
     assert family.families.method == "aggregate"
@@ -314,3 +316,59 @@ def test_current_defaults_distinguish_aggregate_reports_and_model_group_odds():
     assert group.comparison_level == "models"
     selected = bms_groups([L, L], families=parts, group_level="auto", n_samples=10)
     assert selected.comparison_level == "families"
+
+
+@pytest.mark.parametrize("difference", [0.0, 1e-12, 1e-6])
+def test_public_binary_bms_matches_independent_near_tie_integrals(difference):
+    L = np.tile([0.0, difference], (40, 1))
+    likelihood = lambda f: (f + (1 - f) * np.exp(difference)) ** 40
+    moments = [quad(lambda f: f**power * likelihood(f), 0, 1, weight="alg", wvar=(-0.5, -0.5), epsabs=1e-12)[0] / np.pi for power in range(3)]
+    result = bms(L, n_samples=1)
+    assert result.method == "binary_quadrature"
+    assert result.summary_status == "complete"
+    assert result.posterior_parameters is None
+    assert result.model_frequency[0] == pytest.approx(moments[1] / moments[0], abs=1e-11)
+    assert result.frequency_variance[0] == pytest.approx(moments[2] / moments[0] - (moments[1] / moments[0]) ** 2, abs=1e-11)
+    assert result.log_evidence == pytest.approx(np.log(moments[0]), abs=1e-11)
+    assert result.bor == pytest.approx(expit(result.null_log_evidence - result.log_evidence), abs=1e-12)
+
+
+def test_public_binary_method_does_not_require_a_VB_iteration():
+    result = bms(np.tile([0.0, 1e-6], (40, 1)), method="binary_quadrature", maxiter=1, n_samples=1)
+    assert result.method == "binary_quadrature"
+    assert result.n_iter == 0
+    assert result.frequency_variance[0] > 0.12
+
+
+def test_exact_marginal_families_survive_auxiliary_VB_failure():
+    result = bms(np.tile([0.0, 1e-6, 1e-6], (40, 1)), families=[[0], [1, 2]], family_method="marginal", maxiter=1, n_samples=1)
+    assert result.summary_status == "partial"
+    assert "did not converge" in result.summary_error
+    assert np.isnan(result.model_frequency).all()
+    assert result.families.summary_status == "complete"
+    assert result.families.method == "marginal_binary_quadrature"
+    assert result.families.frequency_variance[0] > 0.12
+
+
+def test_exact_family_group_comparison_survives_auxiliary_VB_failure():
+    groups = [np.tile([0.0, 1e-6, 1e-6], (40, 1)), np.tile([1e-6, 0.0, 0.0], (40, 1))]
+    result = bms(groups, families=[[0], [1, 2]], group_level="families", maxiter=1, n_samples=1)
+    direct = bms([L[:, :2] for L in groups], maxiter=1, n_samples=1)
+    assert result.evidence_method == "binary_quadrature"
+    assert result.summary_status == "partial" and result.summary_errors
+    assert result.pooled is None
+    assert result.comparison_pooled.method == "binary_quadrature"
+    assert result.log_bayes_factor == pytest.approx(direct.log_bayes_factor, abs=1e-11)
+    assert result.probability_equal == pytest.approx(direct.probability_equal, abs=1e-11)
+
+
+def test_explicit_variational_binary_method_retains_dirichlet_parameters():
+    result = bms(np.array([[3.0, 0.0], [0.0, 2.0]]), method="variational", n_samples=1)
+    assert result.method == "variational"
+    assert result.posterior_parameters is not None
+
+
+@pytest.mark.parametrize("method", ["unknown", "binary_quadrature"])
+def test_invalid_bms_method_or_binary_dimension_is_rejected(method):
+    with pytest.raises(ValueError, match="method|two"):
+        bms(np.zeros((3, 3)), method=method, n_samples=1)

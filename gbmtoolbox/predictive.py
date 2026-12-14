@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .priors import covariance_matrix
 from .state_model import trial_input
 
 
@@ -27,8 +28,8 @@ class PredictiveResult:
 def _draw_gaussian(mean, cov, rng):
     """Draw from a Gaussian, tolerating a singular or zero covariance."""
     mean = np.asarray(mean, dtype=float).reshape(-1)
-    cov = np.asarray(cov, dtype=float)
-    if mean.size == 0 or np.allclose(cov, 0.0):
+    cov = covariance_matrix(cov, mean.size, name="sampling covariance")
+    if mean.size == 0 or np.all(cov == 0.0):
         return mean.copy()
     vals, vecs = np.linalg.eigh(0.5 * (cov + cov.T))
     vals = np.maximum(vals, 0.0)

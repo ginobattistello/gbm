@@ -30,6 +30,13 @@ def test_all_parameters_fixed_skips_optimizer(binary_data):
     assert fit.math.diagnostics[0].laplace_valid
 
 
+def test_all_fixed_invalid_second_subject_is_not_scored_as_valid():
+    model = StateModel(observation=lambda x, phi, u: 0.0, priors=Priors(observation=GaussianPrior.empty()), observation_covariance=lambda phi, u: u)
+    data = [{"y": np.zeros(2), "u": np.ones(2)}, {"y": np.zeros(2), "u": np.array([1.0, -1.0])}]
+    with pytest.raises(FloatingPointError, match="subject 1: all-fixed.*non-finite.*observation_covariance at trial 1"):
+        individual_fit(data, model, config=Config(verbose=False))
+
+
 def test_fixed_parameter_has_zero_posterior_variance(binary_data):
     def obs(x, ph, u):
         return ph[0]  # Bernoulli logit
@@ -135,3 +142,61 @@ def test_ambiguous_vector_inputs_are_rejected():
     binary = StateModel(observation=lambda x, phi, u_t: phi[0], family="bernoulli", priors=Priors(observation=GaussianPrior([0.0], [1.0])))
     with pytest.raises(ValueError, match="one entry per trial"):
         individual_fit(np.zeros((3, 5)), binary)
+
+
+@pytest.mark.parametrize("with_free_parameter", [False, True])
+def test_fixed_prior_mean_must_satisfy_hard_bounds(with_free_parameter):
+    prior = GaussianPrior([0.0, 0.0], [0.0, 1.0]) if with_free_parameter else GaussianPrior([0.0], [0.0])
+    model = StateModel(observation=lambda x, phi, u: phi.sum(), priors=Priors(observation=prior), observation_covariance=1.0)
+    bounds = [(1.0, 2.0)] + ([None] if with_free_parameter else [])
+    with pytest.raises(ValueError, match="fixed.*outside.*bounds"):
+        individual_fit(np.zeros(2), model, config=Config(hard_bounds=bounds, verbose=False))
+
+
+@pytest.mark.parametrize("scaling", [False, True])
+@pytest.mark.parametrize("side", [-1, 1], ids=["lower", "upper"])
+def test_outward_boundary_mode_retains_MAP_without_unconstrained_evidence(scaling, side):
+    model = StateModel(observation=lambda x, phi, u: phi[0], priors=Priors(observation=GaussianPrior([0.0], [4.0])), observation_covariance=1.0)
+    bounds = [(None, 1.0)] if side == 1 else [(-1.0, None)]
+    fit = individual_fit(np.full(3, side * 10.0), model, config=Config(num_init=1, hard_bounds=bounds, parameter_scaling=scaling, verbose=False))
+    diag = fit.math.diagnostics[0]
+    np.testing.assert_allclose(fit.output.parameters, [[side]], atol=1e-12)
+    assert diag.map_converged and diag.hess_positive_definite
+    assert diag.boundary_constrained
+    assert not diag.laplace_valid
+    assert "boundary" in diag.laplace_failure_reason
+    assert fit.math.covariance[0] is None
+    assert np.isnan(fit.output.log_evidence[0])
+
+
+def test_stationary_mode_at_search_bound_remains_laplace_valid():
+    model = StateModel(observation=lambda x, phi, u: phi[0], priors=Priors(observation=GaussianPrior([0.0], [1.0])), observation_covariance=1.0)
+    fit = individual_fit(np.zeros(2), model, config=Config(num_init=1, hard_bounds=[(0.0, None)], verbose=False))
+    diag = fit.math.diagnostics[0]
+    assert not diag.boundary_constrained
+    assert diag.laplace_valid and diag.laplace_fragile
+    assert diag.laplace_failure_reason is None
+
+
+@pytest.mark.parametrize("named_fixed", [False, True], ids=["empty_parameters", "fixed_named_parameter"])
+def test_zero_free_dimensions_support_propagation_and_plotting(named_fixed):
+    import matplotlib.pyplot as plt
+
+    model = StateModel(
+        evolution=lambda x, theta, u, y: x + 0.1,
+        observation=lambda x, phi, u: x[0] + (phi[0] if named_fixed else 0.0),
+        family="bernoulli" if named_fixed else "gaussian",
+        priors=Priors(observation=GaussianPrior([0.3], [0.0], names=["fixed_bias"]) if named_fixed else GaussianPrior.empty()),
+        initial_state=[0.1],
+        observation_covariance=None if named_fixed else 1.0,
+    )
+    fit = individual_fit(np.zeros(4), model, config=Config(verbose=False, latent_uncertainty="propagated", latent_samples=7))
+    state = fit.output.latent[0]["state"]
+    np.testing.assert_array_equal(state["sd"], np.zeros((4, 1)))
+    np.testing.assert_array_equal(state["covariance"], np.zeros((4, 1, 1)))
+    np.testing.assert_array_equal(state["interval_low"], state["mean"])
+    np.testing.assert_array_equal(state["interval_high"], state["mean"])
+    figure = fit.plot(display=False)
+    assert figure.axes[1].get_legend() is None
+    assert "no path" in figure.axes[1].texts[0].get_text()
+    plt.close(figure)

@@ -69,6 +69,12 @@ within families, select `family_method="marginal"`; to compare group family
 frequencies, select `group_level="families"`. These are different statistical
 analyses, not interchangeable display options.
 
+`method="auto"` integrates two-category frequency posteriors by quadrature;
+larger spaces use variational inference. Exact results report moments and
+`posterior_parameters=None`. Select `method="variational"` explicitly for
+the previous two-model approximation. Check `summary_status` when auxiliary
+summaries are unavailable despite a completed exact comparison.
+
 Check diagnostics before interpreting uncertainty or evidence. A positive
 Hessian and optimizer convergence do not guarantee a global optimum, accurate
 filtering, or an adequate model.

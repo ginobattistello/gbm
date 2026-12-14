@@ -1,7 +1,8 @@
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
-from gbmtoolbox import GaussianPrior, Priors, StateModel
+from gbmtoolbox import Config, GaussianPrior, Priors, StateModel, individual_fit
 
 
 def test_bernoulli_likelihood_matches_formula():
@@ -45,6 +46,16 @@ def test_gaussian_likelihood_matches_formula():
     out = model.evaluate([0, 0], {"y": y, "u": None})
     expected = -0.5 * (np.log(2 * np.pi * 4) + 1.0)
     np.testing.assert_allclose(out["loglik"][0], expected, rtol=1e-10)
+
+
+@pytest.mark.parametrize("mean", [0, 0.0])
+@pytest.mark.parametrize("covariance", [1.0, np.eye(1), lambda phi, u: jnp.eye(1)], ids=["scalar_R", "matrix_R", "callable_R"])
+def test_gaussian_fit_preserves_fractional_outcomes(mean, covariance):
+    model = StateModel(observation=lambda x, phi, u: mean, priors=Priors(observation=GaussianPrior.empty()), observation_covariance=covariance)
+    fit = individual_fit(np.array([0.9]), model, config=Config(verbose=False))
+    expected = -0.5 * (np.log(2 * np.pi) + 0.9**2)
+    np.testing.assert_allclose(fit.math.log_likelihood, [expected], rtol=1e-12)
+    np.testing.assert_allclose(fit.output.log_evidence, [expected], rtol=1e-12)
 
 
 def test_generic_u_dictionary_is_sliced_without_reserved_names():

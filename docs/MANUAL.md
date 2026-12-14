@@ -120,10 +120,12 @@ If `observation` ignores that state, its value has no effect.
 
 One subject: `individual_fit(y, model, u=u)`. Several subjects:
 `individual_fit([{"y": y1, "u": u1}, {"y": y2, "u": u2}], model)`.
-Subjects may have different trial counts. Gaussian outcomes have shape `(T,)`
-or `(T, D)`; binary outcomes are 0/1; categorical outcomes are integer labels
-`0, ..., K-1`. Several subjects must be separate dictionaries, not a stacked
-outcome matrix. `u` is optional: `None`, a numeric trialwise array, or a dict
+Subjects may have different trial counts. All outcomes must be real-valued.
+Gaussian outcomes have shape `(T,)` or `(T, D)` with `D >= 1`; binary and
+categorical outcomes must be vectors `(T,)`, including when supplied inside a
+subject dictionary. Binary outcomes are 0/1; categorical outcomes are integer
+labels `0, ..., K-1`. Several subjects must be separate dictionaries, not a
+stacked outcome matrix. `u` is optional: `None`, a numeric trialwise array, or a dict
 of numeric arrays with leading dimension `T` (scalar dict values are allowed).
 No input field names are reserved. Missing/nonfinite outcomes are not supported.
 
@@ -138,12 +140,21 @@ but do not prove determinism or scientific validity for all inputs.
 `GaussianPrior(mean, covariance)` accepts scalar variance, a diagonal variance
 vector, or a full covariance matrix. **These are variances, not SDs.** A zero
 marginal variance fixes that parameter at its mean; its cross-covariances must
-also be zero. Fixed coordinates leave the optimization and evidence dimension.
+be exactly zero. Small positive variances remain free parameters regardless of
+units. Covariance validation uses relative roundoff tolerances for symmetry
+and positive semidefiniteness; strictly positive-definite noise matrices are
+checked by Cholesky factorization. Negative marginal variances are rejected.
+Fixed coordinates leave the optimization and evidence dimension.
 
 The fitted order is `[theta, phi, log_process_sd, log_observation_sd]`.
 Inspect `model.parameter_layout.names` rather than assuming positions.
 The prior factorizes across these four blocks. Scientific priors may have
-full covariance within the evolution or observation block; cross-block prior
+only `GaussianPrior` distributions, as do estimated process-noise log SDs.
+Estimated Gaussian observation noise supports `GaussianPrior` or
+`GammaPrecisionPrior`. Supplied noise priors must match an estimated-noise
+covariance mode; incompatible priors are rejected at construction.
+Scientific priors may have full covariance within the evolution or observation
+block; cross-block prior
 correlations are not represented. The posterior Hessian can nevertheless
 produce cross-block posterior correlations.
 
@@ -171,6 +182,9 @@ covariance is not automatically estimated and does not accept a callable or
 on log-SDs. The estimated forms are $Q=\mathrm{diag}(e^{2\rho_Q})$ and
 $R=\mathrm{diag}(e^{2\rho_R})$. A callable permits parameter/input-dependent
 covariance, but must remain valid over the parameter region being evaluated.
+Callable Q/R matrices are checked at every evaluated trial. Invalid matrices
+make an optimizer candidate ineligible; errors identify the subject and trial
+(both zero-based). Fixed matrices retain the constant-covariance fast path.
 Binary/categorical outcomes do not use an additional observation covariance.
 
 ### Automatic Gaussian observation noise
@@ -254,17 +268,30 @@ Gaussian, single-mode posterior. The complete evidence expression balances
 fit and prior/posterior concentration; the determinant term alone is not a
 coordinate-independent complexity measure. Other posterior modes are not summed.
 
+Restart selection checks the actual objective, likelihood, prior and gradient;
+a finite penalty returned to SciPy never makes an invalid endpoint eligible.
+Per-start `optimizer_success` records SciPy's termination flag, while `success`
+also requires `objective_valid`. An all-invalid search raises an error. Models
+with all parameters fixed are checked separately for every subject.
+
 `laplace_valid` requires optimizer convergence and a positive-definite observed
 Hessian. Otherwise covariance is `None` and evidence is `NaN`; MAP predictions
-remain available. Hessian eigenvalues are not clipped. Ill conditioning or a
-boundary optimum can set `laplace_fragile`. These flags do not certify model
-adequacy, inner-filter convergence or approximation accuracy.
+remain available. Hessian eigenvalues are not clipped. A failed curvature
+calculation has an explicit `laplace_failure_reason`. If curvature evaluation
+itself fails, `hess_available` is false and the Hessian is `None`; this differs
+from the empty Hessian of a valid all-fixed fit. Ill conditioning or a
+stationary mode at a search bound can set `laplace_fragile`. An actively
+constrained mode with an outward-improving gradient has no ordinary
+unconstrained covariance/evidence; `boundary_constrained` and
+`laplace_failure_reason` explain that classification. These flags do not certify
+model adequacy, inner-filter convergence or approximation accuracy.
 
 ### Hard bounds
 
 `Config(hard_bounds=...)` specifies one `(low, high)` pair or `None` per resolved
-parameter; either endpoint may be `None`. These restrict the search. GBM does
-not renormalize a truncated prior or compute a boundary-aware evidence integral.
+parameter; either endpoint may be `None`. These restrict the search. GBM checks
+fixed prior means against their bounds before removing fixed coordinates. GBM
+does not renormalize a truncated prior or compute a boundary-aware evidence integral.
 If bounds represent scientific support, the returned evidence is not generally
 the evidence of that normalized bounded model. A boundary mode also need not be
 stationary for the unconstrained log joint. Use appropriate transformed priors
@@ -347,23 +374,43 @@ After at most `filter_max_iter` iterations, the approximate covariance and
 predictive log likelihood are
 
 $$
-P^{+}=\mathrm{sym}([(1+\epsilon)I+PC]^{-1}P)
+P^{+}=\mathrm{sym}([I+PC]^{-1}P)
 $$
 
 $$
 \log\widetilde{p}(y_t)=\ell(m+Ps)-\frac{1}{2}s^\top Ps
--\frac{1}{2}\log\det[(1+\epsilon)I+PC]
+-\frac{1}{2}\log\det[I+PC]
 $$
 
-At convergence and zero jitter, this is the usual local Laplace calculation
+At convergence, this is the usual local Laplace calculation
 when the logits are affine in the state. For nonlinear logits, Fisher curvature
 omits second derivatives of the observation map and is generally not the exact
 observed state-posterior Hessian. Finite iterations add another approximation;
 there is no guarantee the update reaches the mode. These approximate masses
 are not guaranteed to normalize exactly over all possible outcomes.
 
-`filter_jitter` regularizes discrete solves; it does not add variance to null
-state directions. Avoiding covariance eigenvectors makes derivatives well
+`fit.math.filter_diagnostics[subject]` retains the MAP update flags, iteration
+counts, and zero-based `unconverged_trials`, with `n_unconverged` and `converged`
+summaries. It is `None` for deterministic models. Fit summaries warn when any
+inner update fails, independently of optimizer convergence and Laplace status.
+
+`fit.output.prediction_method` identifies the existing prediction arrays:
+`response_at_predicted_state_mean` for filtered models and
+`response_at_deterministic_state` otherwise. Both condition on MAP static
+parameters. For nonlinear links, a response at the mean differs from the
+response integrated over state uncertainty. For a Bernoulli logit distributed
+as `N(1,4)`, these are approximately 0.731059 and 0.647726; exponentiating the
+filter's approximate log score gives a third quantity, approximately 0.640822
+for outcome 1. GBM does not label these approximate scores as normalized
+predictive probabilities.
+
+All-fixed and parameter-free models support propagated uncertainty: repeated
+fixed parameters give exactly zero parameter-induced state SD. Conditional
+filtered-state uncertainty, when present, remains a separate quantity.
+
+`filter_jitter` regularizes iterative discrete solves only; it is absent from
+the reported covariance and determinant. An unusable final solve makes scoring
+fail. Avoiding covariance eigenvectors makes derivatives well
 behaved at repeated eigenvalues, but changing covariance rank remains delicate.
 
 ### When to use filtering and what to inspect
@@ -420,6 +467,8 @@ state paths/outcomes. Generated outcomes feed subsequent evolution; trial
 inputs are copied from the template. If rewards or stimuli depend on simulated
 choices, supply a simulator for that task/environment rather than treating a
 recorded adaptive input sequence as a freely generated experiment.
+Tutorial 07 illustrates predictive replay: its choice-rate comparisons reuse
+rewards generated from actual choices, holding that reward sequence fixed.
 
 These simulations check model adequacy; they do not establish that parameters
 or competing models are identifiable. Posterior-predictive draws require valid
@@ -474,7 +523,8 @@ s_{\rm corrected}=\sqrt{(SSE+U)/T},\qquad
 U=\sum_tJ_t\Sigma J_t^\top.$$
 
 `inflation_factor` compares these two residual scales. `reported_sd` separately
-records the fitted noise summary. A large factor indicates prediction uncertainty
+records the fitted noise summary. Positive corrected SD divided by zero gives
+positive infinity; zero/zero gives NaN. A large factor indicates prediction uncertainty
 contributes substantially; a factor near 1 does not validate the prior, model,
 posterior approximation or reported noise. There is no universal 1.1 cutoff.
 This is a first-order prediction approximation, not an exact nonlinear expected
@@ -520,7 +570,11 @@ $$r\sim\mathrm{Dirichlet}(\alpha_0),\quad
 z_s\mid r\sim\mathrm{Categorical}(r),\quad
 p(y_s\mid z_s=k)=e^{L_{sk}}.$$
 
-Mean-field inference alternates responsibilities and counts:
+The default `method="auto"` integrates two-category analyses by quadrature and
+uses mean-field inference for larger spaces. `method="variational"` explicitly
+selects the approximation, including for two models; `"binary_quadrature"`
+requires an eligible binary analysis. Mean-field inference alternates
+responsibilities and counts:
 
 $$\gamma_{sk}\propto\exp[L_{sk}+\psi(\alpha_k)-\psi(\sum_j\alpha_j)],\qquad
 \alpha_k=\alpha_{0k}+\sum_s\gamma_{sk}.$$
@@ -537,8 +591,9 @@ frequency information. Weak nonconstant rows can still suffer mean-field bias.
 | `bor` | Posterior probability of a fixed equal-frequency null under equal hypothesis prior odds |
 | `protected_exceedance_prob` (PXP) | $(1-\mathrm{BOR})\mathrm{EP}+\mathrm{BOR}/K$ |
 
-The alternative's `log_evidence` is a variational lower bound for model-only
-BMS. The null is $F_0=\sum_s\log[(1/K)\sum_ke^{L_{sk}}]$ and
+The alternative's `log_evidence` is an integrated binary evidence or a
+variational lower bound, identified by `method`.
+The null is $F_0=\sum_s\log[(1/K)\sum_ke^{L_{sk}}]$ and
 $\mathrm{BOR}=\mathrm{sigmoid}(F_0-F_1)$. Approximation errors in bounds
 need not cancel in hypothesis odds. EP is not the probability that a model is
 universally true or that every subject uses it.
@@ -551,12 +606,13 @@ universally true or that every subject uses it.
 | With $F$ families of sizes $K_f$ | $\alpha_{0k}=1/(FK_f)$ for $k\in f$ |
 | `family_method` | `"aggregate"` |
 | `group_level` | `"models"`, even when families are supplied |
+| `method` | `"auto"`: binary integration when eligible, VB otherwise |
 
 Explicit `alpha0` overrides prior counts. Use `np.ones(K)` for one count per
 model. Families must be nonempty, disjoint, zero-based and cover all columns.
 
-**Aggregate:** sum the model-level variational Dirichlet counts and assignments
-within families. This is exact aggregation of an approximate posterior. It
+**Aggregate:** sum model-level frequencies and assignments within families.
+For a variational Dirichlet posterior, this sums Dirichlet counts exactly. It
 retains a population distribution over the individual models. Weak evidence,
 unequal family sizes and small prior counts can produce large mean-field bias.
 
@@ -574,7 +630,7 @@ from gbmtoolbox import bms
 result = bms(L, families=[[0, 1], [2, 3]], family_method="marginal")
 ```
 
-For two marginal families, numerical quadrature integrates
+For two models or two marginal families, numerical quadrature integrates
 
 $$p(r\mid y)\propto r^{a-1}(1-r)^{b-1}
 \prod_s[re^{L_{s0}}+(1-r)e^{L_{s1}}].$$
@@ -582,9 +638,16 @@ $$p(r\mid y)\propto r^{a-1}(1-r)^{b-1}
 It returns integrated means, variances, assignments, evidence and EP, up to
 numerical error. This posterior is generally not Beta, so
 `posterior_parameters=None`; `expected_counts` are not exact Dirichlet parameters.
-More than two marginal families and all model-only BMS reports use mean-field
-inference. Duplicating every model within a family leaves its marginal evidence
+Larger frequency spaces use mean-field inference. Near ties can make VB
+overconfident or prevent convergence; increasing an equality tolerance only
+moves that discontinuity. Duplicating every model within a family leaves its marginal evidence
 unchanged; aggregation need not have this invariance.
+
+`summary_status="partial"` identifies an exact family analysis with unavailable
+auxiliary summaries. Inspect `summary_error` and family `summary_errors`;
+unavailable model arrays contain NaNs and unavailable within-family entries
+are `None`. Exact `expected_counts` include prior plus informative-subject
+expected counts; they are not posterior concentration parameters.
 
 The family null uses probability $1/(FK_f)$ for each model in family $f$.
 Family BOR compares it with the full-model bound for aggregate inference, or
@@ -608,7 +671,8 @@ one; `alpha0` controls only the per-condition analyses. `family_method` also
 controls tuple-family inference; use `"marginal"` explicitly for integration.
 `xp` and `pxp` concern the prevalence of equal versus unequal tuples, not a
 probability that all subjects share one model. `best` uses the model-tuple
-variational frequencies even when tuple-family reports use marginal integration.
+frequencies even when tuple-family reports use marginal integration. An entry
+of `best` is `None` when that auxiliary model-tuple summary is unavailable.
 
 `factors=np.array([[0,1],[2,3]])` defines a complete factorial condition layout.
 Each non-singleton axis tests equality along that axis at all combinations of
@@ -629,8 +693,12 @@ $$P(H_=\mid y)=\mathrm{sigmoid}[F_=-F_{\ne}+\log(\pi_=/(1-\pi_=))].$$
 `prior_equal=0.5` sets $\pi_=$; each profile has the same specified Dirichlet
 prior. Two comparison categories use integrated frequency evidence; larger
 spaces use variational bounds. `evidence_method` identifies the calculation.
-`comparison_pooled` and `comparison_per_group` remain variational BMS summaries
-even when the top-level group odds use binary quadrature.
+`comparison_pooled` and `comparison_per_group` use the primary comparison's
+method. A successful binary comparison survives auxiliary VB failures: check
+`summary_status` and `summary_errors`; unavailable `pooled`/`per_group` model
+reports are `None`. The legacy `variational_log_evidence_*` fields are NaN when
+variational comparison evidence was not computed. Explicit
+`method="variational"` selects VB group odds as well.
 
 The default compares **model frequencies**. For family frequencies, use
 
@@ -670,6 +738,11 @@ result = hierarchical_fit(
 
 The keyword `hbi_config` is retained by the current API; it does not indicate
 full HBI inference. Old imports `hbi_main` and `HBIConfig` are not exported.
+
+Hierarchical input must be a nonempty sequence of subject dictionaries, even
+for one participant: `[{"y": y}]`. Raw outcome vectors are rejected. Each
+refit must return exactly the requested subject count, finite evidence and
+available Laplace covariance before the group update proceeds.
 
 For subject posterior block means $m_{sk}$, covariances $S_{sk}$ and
 responsibilities $\gamma_{sk}$, write $N_k=\sum_s\gamma_{sk}$. The proposed group
@@ -723,6 +796,10 @@ Scaling is off by default and can change convergence paths/local optima.
 Worker startup and compilation can outweigh gains for short fits. Do not assume
 a benchmark speedup transfers to a different model or hardware.
 
+Pickled models discard cached execution keys and recompute callable identities
+in the receiving process. This includes notebook-defined functions serialized
+for workers; numerical model settings and priors remain part of the saved state.
+
 `Config(random_state=42)` seeds individual optimization and parameter propagation
 through separate streams by subject index. Reordering subjects changes their
 assigned streams. Hierarchical fitting inherits that seed unless an explicit
@@ -732,7 +809,8 @@ BMS and predictive functions have separate `random_state` arguments.
 across JAX versions or hardware.
 
 A seed does not fix runtime: compilation, caches, process startup and load vary.
-Unless already configured, a persistent JAX cache is set at
+When the JAX version provides the optional cache settings, and unless already
+configured, a persistent JAX cache is set at
 `~/.cache/gbmtoolbox/jax`; disable it with
 `jax.config.update("jax_enable_compilation_cache", False)`.
 Inspect `fit.profile.timings` and `fit.math.diagnostics[s].timings`,

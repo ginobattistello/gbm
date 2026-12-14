@@ -15,12 +15,20 @@ from scipy.optimize import minimize
 
 _COMPILED_OBJECTIVE_CACHE = {}
 
+
 # Persist compiled executables across processes, unless the user has already
 # chosen a cache directory (``jax.config`` or ``JAX_COMPILATION_CACHE_DIR``).
 # Disable with ``jax.config.update("jax_enable_compilation_cache", False)``.
-if jax.config.jax_compilation_cache_dir is None:
-    jax.config.update("jax_compilation_cache_dir", str(Path.home() / ".cache" / "gbmtoolbox" / "jax"))
-    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
+def _configure_compilation_cache(config):
+    """Set optional cache defaults only when supported and not user-configured."""
+    if not hasattr(config, "jax_compilation_cache_dir") or config.jax_compilation_cache_dir is not None:
+        return
+    config.update("jax_compilation_cache_dir", str(Path.home() / ".cache" / "gbmtoolbox" / "jax"))
+    if hasattr(config, "jax_persistent_cache_min_compile_time_secs"):
+        config.update("jax_persistent_cache_min_compile_time_secs", 0.5)
+
+
+_configure_compilation_cache(jax.config)
 
 
 @dataclass(frozen=True)
@@ -100,7 +108,11 @@ class Config:
 
 @dataclass
 class StartRecord:
-    """Outcome of one L-BFGS-B start, kept so restarts can be compared."""
+    """A restart's true score and gradient, with SciPy's raw termination status.
+
+    ``success`` requires both ``optimizer_success`` and ``objective_valid``.
+    Finite penalties used during search never count as valid endpoints.
+    """
 
     initial_parameters: np.ndarray
     final_parameters: np.ndarray
@@ -112,6 +124,8 @@ class StartRecord:
     gradient_norm: float
     n_evaluations: int = 0
     elapsed_seconds: float = 0.0
+    optimizer_success: bool = False
+    objective_valid: bool = True
 
 
 @dataclass
@@ -121,8 +135,9 @@ class OptimizationDiagnostics:
     Covers the multi-start search (``starts``, ``search_path``), the winning
     optimiser run (``lbfgsb_*``, ``abs_grad``) and the separately recomputed
     observed Hessian (``hess_*``, ``laplace_*``). ``laplace_valid`` is false
-    when the selected optimizer run has not converged or that Hessian is not
-    positive definite. These failures are reported rather than repaired.
+    when the selected optimizer run has not converged, curvature is unavailable
+    or not positive definite, or the mode is actively constrained by a bound.
+    Failures have explicit reasons and do not silently repair the statistics.
     """
 
     starts: list[StartRecord] = field(default_factory=list)
@@ -143,9 +158,13 @@ class OptimizationDiagnostics:
     laplace_fragile: bool = False
     map_converged: bool = False
     hess_positive_definite: bool = False
+    hess_available: bool = False
     timings: dict[str, float] = field(default_factory=dict)
     n_evaluations: int = 0
     parameter_scaling: str = "none"
+    objective_valid: bool = False
+    boundary_constrained: bool = False
+    laplace_failure_reason: str | None = None
 
 
 @dataclass
@@ -155,7 +174,8 @@ class OptimizationResult:
     ``parameters`` is the full vector including any fixed entries, while
     ``free_parameters``, ``hessian`` and ``covariance`` live in the reduced
     free space picked out by ``free_mask``. ``covariance`` and ``log_evidence``
-    are ``None``/``nan`` when the observed Hessian is not positive definite.
+    are ``None``/``nan`` when Laplace inference is rejected. ``hessian`` is
+    ``None`` when curvature evaluation itself is unavailable.
     """
 
     parameters: np.ndarray
@@ -163,7 +183,7 @@ class OptimizationResult:
     log_likelihood: float
     log_prior: float
     log_joint: float
-    hessian: np.ndarray
+    hessian: np.ndarray | None
     covariance: np.ndarray | None
     log_evidence: float
     diagnostics: OptimizationDiagnostics
@@ -219,6 +239,10 @@ def resolved_hard_bounds(config: Config, model):
         lo, hi = pair
         if lo is not None and hi is not None and not lo < hi:
             raise ValueError(f"hard_bounds[{j}] must satisfy low < high")
+        if model.parameter_layout.fixed_mask[j]:
+            value = model.parameter_layout.mean[j]
+            if (lo is not None and value < lo) or (hi is not None and value > hi):
+                raise ValueError(f"fixed parameter {model.parameter_layout.names[j]!r} has mean {value} outside its hard bounds {pair}")
     return bounds
 
 
@@ -247,21 +271,21 @@ def _clip_to_bounds(x, bounds):
     return x
 
 
-def _at_hard_bounds(parameters, hard_bounds):
-    """Identify fitted parameters lying on explicit hard bounds."""
-    at_bounds = np.zeros(len(parameters), dtype=bool)
+def _active_bound_sides(parameters, hard_bounds, scales):
+    """Identify active lower/upper search bounds with coordinate-relative tolerances."""
+    lower = np.zeros(len(parameters), dtype=bool)
+    upper = np.zeros(len(parameters), dtype=bool)
     if hard_bounds is None:
-        return at_bounds
+        return lower, upper
     for j, (value, pair) in enumerate(zip(parameters, hard_bounds)):
         if pair is None:
             continue
         lo, hi = pair
-        tol = 1e-7 * max(1.0, abs(float(value)))
-        if lo is not None and abs(value - lo) <= tol:
-            at_bounds[j] = True
-        if hi is not None and abs(value - hi) <= tol:
-            at_bounds[j] = True
-    return at_bounds
+        if lo is not None:
+            lower[j] = abs(value - lo) <= 1e-7 * max(scales[j], abs(value), abs(lo))
+        if hi is not None:
+            upper[j] = abs(value - hi) <= 1e-7 * max(scales[j], abs(value), abs(hi))
+    return lower, upper
 
 
 def _compiled_objective_functions(model, free_idx, config):
@@ -381,6 +405,12 @@ def _objective_context(model, config, prepared_data):
     )
 
 
+def _finite_objective_result(result):
+    """Check actual density components and gradient, before SciPy penalties."""
+    (value, (ll, lp)), grad = result
+    return bool(np.all(np.isfinite([value, ll, lp])) and np.all(np.isfinite(grad)))
+
+
 def preflight_objective(model, config, prepared_data):
     """Warm and check exactly the executable subsequently used by SciPy."""
     context = _objective_context(model, config, prepared_data)
@@ -388,7 +418,11 @@ def preflight_objective(model, config, prepared_data):
     z0 = context["inverse"] @ (x0 - context["offset"])
     result = context["compiled"]["value_and_grad"](jnp.asarray(z0), *context["args"])
     (value, (ll, lp)), grad = jax.device_get(result)
-    if not np.isfinite(value) or not np.isfinite(ll) or not np.isfinite(lp) or not np.all(np.isfinite(grad)):
+    if not _finite_objective_result(((value, (ll, lp)), grad)):
+        full = _reconstruct_host(x0, context["mean"], context["mask"])
+        error = model.covariance_error(full, prepared_data)
+        if error is not None:
+            raise ValueError(error)
         raise ValueError("JAX likelihood, prior or gradient is non-finite at the initial point")
     context["preflight_result"] = ((value, (ll, lp)), grad)
     context["preflight_z"] = z0
@@ -496,6 +530,10 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
     first_seconds = perf_counter() - first_started
 
     if d == 0:
+        if not _finite_objective_result(first_result):
+            error = model.covariance_error(mean, prepared)
+            detail = f": {error}" if error is not None else ""
+            raise FloatingPointError(f"all-fixed model has a non-finite objective, likelihood, prior or gradient{detail}")
         (_, (ll, lp)), _ = first_result
         ll = float(ll)
         lp = float(lp)
@@ -512,6 +550,7 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
             laplace_fragile=False,
             map_converged=True,
             hess_positive_definite=True,
+            hess_available=True,
             timings={
                 "first_objective": first_seconds,
                 "optimization": 0.0,
@@ -520,30 +559,32 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
                 "optimize_total": perf_counter() - total_started,
             },
             parameter_scaling=context["scaling"],
+            objective_valid=True,
         )
         return OptimizationResult(mean.copy(), np.zeros(0), ll, lp, ll + lp, np.zeros((0, 0)), np.zeros((0, 0)), ll + lp, diagnostics, free_mask)
 
-    invalid_count = 0
+    invalid_count = int(not _finite_objective_result(first_result))
     # Reuse the warmed evaluation on SciPy's first request.
     last_x, last_result = first_z.copy(), first_result
 
-    def scipy_fun(x):
-        """Value and gradient for SciPy, counting non-finite evaluations.
-
-        A non-finite objective is reported back as a large finite penalty with
-        a zero gradient, so one bad region cannot abort the whole search; the
-        occurrences are counted in ``n_invalid_evaluations`` instead.
-        """
+    def evaluate(x):
+        """Cache actual value/components/gradient for SciPy and endpoint checks."""
         nonlocal invalid_count, last_x, last_result
         if not np.array_equal(x, last_x):
             last_x = np.asarray(x, dtype=float).copy()
             last_result = jax.device_get(objective_value_and_grad_jax(jnp.asarray(x, dtype=jnp.float64)))
-        (value, _), grad = last_result
+            if not _finite_objective_result(last_result):
+                invalid_count += 1
+        return last_result
+
+    def scipy_fun(x):
+        """Use finite penalties during search; endpoints are validated separately."""
+        result = evaluate(x)
+        if not _finite_objective_result(result):
+            return (1e100, np.zeros_like(np.asarray(x, dtype=float)))
+        (value, _), grad = result
         value_np = float(value)
         grad_np = np.asarray(grad, dtype=float)
-        if not np.isfinite(value_np) or not np.all(np.isfinite(grad_np)):
-            invalid_count += 1
-            return (1e100, np.zeros_like(np.asarray(x, dtype=float)))
         return value_np, grad_np
 
     init_list = [_clip_to_bounds(free_mean, bounds)]
@@ -556,6 +597,7 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
     best_path = None
     best_path_log_joint = None
     best_success = False
+    best_result = None
     optimization_started = perf_counter()
 
     def log_joint_at(z):
@@ -581,36 +623,41 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
         res = minimize(
             scipy_fun, z_init, method="L-BFGS-B", jac=True, bounds=context["optimizer_bounds"], callback=callback, options={"maxiter": config.maxiter}
         )
-        fval = float(res.fun)
-        if getattr(res, "jac", None) is not None:
-            grad = np.asarray(res.jac, dtype=float)
-        else:
-            _, grad = scipy_fun(res.x)
+        endpoint_result = evaluate(res.x)
+        (value, _), grad_j = endpoint_result
+        fval = float(value)
+        grad = np.asarray(grad_j, dtype=float)
+        objective_valid = bool(np.all(np.isfinite(res.x)) and _finite_objective_result(endpoint_result))
+        successful = bool(res.success and objective_valid)
         logjoint = -fval
         starts.append(
             StartRecord(
                 initial_parameters=_reconstruct_host(init, mean, free_mask),
                 final_parameters=_reconstruct_host(to_free(res.x), mean, free_mask),
                 log_joint=logjoint,
-                success=bool(res.success and np.isfinite(logjoint)),
+                success=successful,
                 status=int(res.status),
                 message=str(res.message),
                 n_iter=int(getattr(res, "nit", 0)),
                 gradient_norm=float(np.linalg.norm(inverse.T @ grad)) if np.all(np.isfinite(grad)) else np.nan,
                 n_evaluations=int(getattr(res, "nfev", 0)),
                 elapsed_seconds=perf_counter() - start_started,
+                optimizer_success=bool(res.success),
+                objective_valid=objective_valid,
             )
         )
-        successful = bool(res.success and np.isfinite(fval))
-        if np.isfinite(fval) and (best is None or (successful and not best_success) or (successful == best_success and fval < best_fval)):
+        if objective_valid and (best is None or (successful and not best_success) or (successful == best_success and fval < best_fval)):
             best = res
             best_success = successful
             best_fval = float(fval)
             best_path = np.vstack(path)
             best_path_log_joint = np.asarray(path_log_joint, dtype=float)
+            best_result = endpoint_result
 
     if best is None or not np.isfinite(best_fval):
-        raise RuntimeError("MAP optimization did not find a finite objective value")
+        error = model.covariance_error(_reconstruct_host(to_free(last_x), mean, free_mask), prepared)
+        detail = f": {error}" if error is not None else ""
+        raise RuntimeError(f"MAP optimization did not find an endpoint with finite objective components and gradient{detail}")
 
     best_path_log_joint[0] = log_joint_at(best_path[0])
     optimization_seconds = perf_counter() - optimization_started
@@ -619,33 +666,55 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
     full_hat = _reconstruct_host(xhat, mean, free_mask)
     components_started = perf_counter()
     # Value-and-gradient already returns the density components as auxiliary outputs.
-    final_result = last_result if np.array_equal(zhat, last_x) else jax.device_get(objective_value_and_grad_jax(jnp.asarray(zhat)))
+    final_result = best_result
     (_, (final_ll_j, final_lp_j)), _ = final_result
     final_ll, final_lp = float(final_ll_j), float(final_lp_j)
     components_seconds = perf_counter() - components_started
     logjoint = final_ll + final_lp
-    at_bounds_full = _at_hard_bounds(full_hat, resolved_hard_bounds)
+    lower, upper = _active_bound_sides(full_hat, resolved_hard_bounds, np.sqrt(np.diag(model.parameter_layout.covariance)))
+    at_bounds_full = lower | upper
     at_any_bound = bool(np.any(at_bounds_full))
+    best_gradient = inverse.T @ np.asarray(final_result[1], dtype=float)
+    standardized_gradient = best_gradient * np.sqrt(np.diag(free_covariance))
+    boundary_constrained = bool(np.any(lower[free_mask] & (standardized_gradient > 1e-6)) or np.any(upper[free_mask] & (standardized_gradient < -1e-6)))
 
     hessian_started = perf_counter()
-    if config.hessian_method == "autodiff":
-        H_z = np.asarray(objective_hessian_jax(jnp.asarray(zhat, dtype=jnp.float64)), dtype=float)
-        H = inverse.T @ H_z @ inverse
-    else:
-        H = central_hessian(lambda x: float(objective_jax(jnp.asarray(to_optimizer(x), dtype=jnp.float64))), xhat, config.hessian_relative_step)
+    hessian_error = None
+    try:
+        if config.hessian_method == "autodiff":
+            H_z = np.asarray(objective_hessian_jax(jnp.asarray(zhat, dtype=jnp.float64)), dtype=float)
+            H = inverse.T @ H_z @ inverse
+        else:
+            H = central_hessian(lambda x: float(objective_jax(jnp.asarray(to_optimizer(x), dtype=jnp.float64))), xhat, config.hessian_relative_step)
+        H = 0.5 * (H + H.T)
+        if not np.all(np.isfinite(H)):
+            raise FloatingPointError("observed Hessian contains non-finite values")
+        eig = np.linalg.eigvalsh(H)
+        min_eig, max_eig = float(np.min(eig)), float(np.max(eig))
+        positive_definite = bool(np.all(eig > 0.0))
+    except (ArithmeticError, ValueError, TypeError, RuntimeError, np.linalg.LinAlgError) as exc:
+        # The objective and first derivative were validated independently.
+        # Curvature failure must not discard that usable optimizer result.
+        H = None
+        min_eig = max_eig = np.nan
+        positive_definite = False
+        hessian_error = f"Hessian unavailable: {type(exc).__name__}: {exc}"
     hessian_seconds = perf_counter() - hessian_started
-    H = 0.5 * (H + H.T)
-    if not np.all(np.isfinite(H)):
-        raise FloatingPointError("observed Hessian contains non-finite values")
-
-    eig = np.linalg.eigvalsh(H)
-    min_eig, max_eig = float(np.min(eig)), float(np.max(eig))
-    positive_definite = bool(np.all(eig > 0.0))
     condition_number = float(max_eig / min_eig) if positive_definite and min_eig > 0 else np.inf
     ill = bool(positive_definite and (not np.isfinite(condition_number) or condition_number >= config.condition_number_warn))
-    map_converged = bool(best.success and np.isfinite(logjoint))
-    laplace_valid = bool(positive_definite and map_converged)
+    map_converged = best_success
+    laplace_valid = bool(positive_definite and map_converged and not boundary_constrained)
     laplace_fragile = bool(laplace_valid and (ill or at_any_bound))
+    if not map_converged:
+        laplace_failure_reason = "MAP optimization did not converge"
+    elif hessian_error is not None:
+        laplace_failure_reason = hessian_error
+    elif boundary_constrained:
+        laplace_failure_reason = "boundary mode is not stationary for the unconstrained objective"
+    elif not positive_definite:
+        laplace_failure_reason = "observed Hessian is not positive definite"
+    else:
+        laplace_failure_reason = None
 
     if ill and config.verbose:
         warnings.warn("observed Hessian is ill-conditioned; Laplace uncertainty/evidence may be unreliable", RuntimeWarning, stacklevel=2)
@@ -653,6 +722,8 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
         warnings.warn("MAP estimate lies on a hard bound; the Gaussian Laplace approximation may be unreliable", RuntimeWarning, stacklevel=2)
     if not map_converged and config.verbose:
         warnings.warn("MAP optimization did not converge; covariance and log evidence are unavailable", RuntimeWarning, stacklevel=2)
+    if hessian_error is not None and config.verbose:
+        warnings.warn(hessian_error, RuntimeWarning, stacklevel=2)
 
     if laplace_valid:
         covariance = np.linalg.inv(H)
@@ -661,13 +732,6 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
     else:
         covariance = None
         log_evidence = np.nan
-
-    if getattr(best, "jac", None) is not None:
-        best_gradient = np.asarray(best.jac, dtype=float)
-    else:
-        _, grad_j = objective_value_and_grad_jax(jnp.asarray(zhat, dtype=jnp.float64))
-        best_gradient = np.asarray(grad_j, dtype=float)
-    best_gradient = inverse.T @ best_gradient
 
     diagnostics = OptimizationDiagnostics(
         starts=starts,
@@ -688,6 +752,7 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
         laplace_fragile=laplace_fragile,
         map_converged=map_converged,
         hess_positive_definite=positive_definite,
+        hess_available=H is not None,
         timings={
             "first_objective": first_seconds,
             "optimization": optimization_seconds,
@@ -697,5 +762,8 @@ def optimize_map(subject_data, model, config: Config, *, rng=None, prepared_data
         },
         n_evaluations=sum(s.n_evaluations for s in starts),
         parameter_scaling=context["scaling"],
+        objective_valid=True,
+        boundary_constrained=boundary_constrained,
+        laplace_failure_reason=laplace_failure_reason,
     )
     return OptimizationResult(full_hat, xhat, final_ll, final_lp, logjoint, H, covariance, log_evidence, diagnostics, free_mask)

@@ -87,8 +87,12 @@ def test_scaled_fit_matches_analytic_gaussian_solution(bounds):
     a, b = fits
     np.testing.assert_allclose(a.output.parameters, b.output.parameters, atol=3e-6)
     np.testing.assert_allclose(a.math.hessian[0], b.math.hessian[0], atol=1e-10)
-    np.testing.assert_allclose(a.math.covariance[0], b.math.covariance[0], atol=1e-12)
-    np.testing.assert_allclose(a.output.log_evidence, b.output.log_evidence, atol=1e-8)
+    if bounds is None:
+        np.testing.assert_allclose(a.math.covariance[0], b.math.covariance[0], atol=1e-12)
+        np.testing.assert_allclose(a.output.log_evidence, b.output.log_evidence, atol=1e-8)
+    else:
+        assert a.math.covariance[0] is b.math.covariance[0] is None
+        assert np.isnan(a.output.log_evidence[0]) and np.isnan(b.output.log_evidence[0])
     X = np.column_stack([np.ones(len(u)), u])
     precision = np.linalg.inv(model.priors.observation.covariance)
     H = X.T @ X / 0.4 + precision

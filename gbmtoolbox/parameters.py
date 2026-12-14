@@ -134,7 +134,7 @@ class ParameterLayout:
     @property
     def fixed_mask(self) -> np.ndarray:
         """True for parameters pinned at their prior mean by a zero variance."""
-        fixed = np.isclose(np.diag(self.covariance), 0.0, atol=1e-14, rtol=0.0)
+        fixed = np.diag(self.covariance) == 0.0
         if isinstance(self.observation_noise_prior, GammaPrecisionPrior):
             fixed[self.observation_noise_slice] = False
         return fixed
@@ -197,6 +197,20 @@ def _block_diag(blocks: list[np.ndarray]) -> np.ndarray:
     return out
 
 
+def _validate_noise_priors(process_prior, observation_prior, *, process_estimated, observation_estimated):
+    """Reject unsupported distributions and supplied priors that would be unused."""
+    if process_prior is not None and not isinstance(process_prior, GaussianPrior):
+        raise TypeError("process_noise_prior must be a GaussianPrior")
+    if observation_prior is not None and not isinstance(observation_prior, (GaussianPrior, GammaPrecisionPrior)):
+        raise TypeError("observation_noise_prior must be a GaussianPrior or GammaPrecisionPrior")
+    if process_prior is not None and not process_estimated:
+        raise ValueError("process_noise_prior requires process_covariance='diagonal'")
+    if observation_prior is not None and not observation_estimated:
+        raise ValueError("observation_noise_prior requires estimated Gaussian observation covariance")
+    if process_estimated and process_prior is None:
+        raise ValueError("process_noise_prior is required when process_covariance='diagonal'")
+
+
 def build_parameter_layout(
     priors: Priors,
     *,
@@ -206,6 +220,9 @@ def build_parameter_layout(
     observation_noise_prior: GaussianPrior | GammaPrecisionPrior | None = None,
 ) -> ParameterLayout:
     """Construct the resolved full parameter vector and block-diagonal prior."""
+    _validate_noise_priors(
+        process_noise_prior, observation_noise_prior, process_estimated=bool(process_noise_dim), observation_estimated=bool(observation_noise_dim)
+    )
     blocks = [priors.evolution, priors.observation]
     theta_slice = slice(0, priors.evolution.dim)
     phi_slice = slice(priors.evolution.dim, priors.dim)

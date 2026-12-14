@@ -119,6 +119,12 @@ def hierarchical_fit(data, models, *, fit_config: Config | None = None, hbi_conf
     """
     if not isinstance(models, (list, tuple)) or len(models) == 0:
         raise ValueError("models must be a non-empty sequence of StateModel objects")
+    if not isinstance(data, (list, tuple)) or not data:
+        raise ValueError("data must be a non-empty sequence of subject dictionaries; wrap one subject as [{'y': y}]")
+    for n, subject in enumerate(data):
+        if not isinstance(subject, dict) or "y" not in subject:
+            raise ValueError(f"subject {n}: data must contain dictionaries with a 'y' field")
+    n_subjects = len(data)
     if fit_config is None:
         fit_config = Config(verbose=False, display=False, latent_uncertainty="none")
     else:
@@ -136,20 +142,32 @@ def hierarchical_fit(data, models, *, fit_config: Config | None = None, hbi_conf
     history = []
     converged = False
     fits = None
-    r = np.full((len(data), len(models)), 1.0 / len(models))
+    r = np.full((n_subjects, len(models)), 1.0 / len(models))
 
     for it in range(1, hbi_config.maxiter + 1):
         fits = []
-        lme = np.zeros((len(data), len(models)))
+        lme = np.zeros((n_subjects, len(models)))
         for k, (model, priors) in enumerate(zip(models, group_priors)):
             # replace() changes only theta/phi priors; Q/R modes and noise priors stay untouched.
             mk = replace(model, priors=priors)
             fit = individual_fit(data, mk, config=replace(fit_config, random_state=model_seeds[k]))
+            evidence = np.asarray(fit.output.log_evidence, dtype=float)
+            parameters = np.asarray(fit.output.parameters)
+            if (
+                evidence.shape != (n_subjects,)
+                or parameters.ndim != 2
+                or parameters.shape[0] != n_subjects
+                or len(fit.math.diagnostics) != n_subjects
+                or len(fit.math.covariance) != n_subjects
+            ):
+                raise RuntimeError(f"model {k}: inconsistent fitted subject counts; expected {n_subjects} subjects")
             for n, diag in enumerate(fit.math.diagnostics):
-                if not diag.laplace_valid:
+                if not diag.laplace_valid or fit.math.covariance[n] is None:
                     raise RuntimeError(f"hierarchical_fit requires a converged MAP and valid Laplace curvature: model {k}, subject {n}")
+            if not np.all(np.isfinite(evidence)):
+                raise RuntimeError(f"model {k}: hierarchical_fit requires finite evidence for every subject")
             fits.append(fit)
-            lme[:, k] = fit.output.log_evidence
+            lme[:, k] = evidence
 
         r = _responsibilities(lme, alpha)
         alpha = 1.0 + np.sum(r, axis=0)

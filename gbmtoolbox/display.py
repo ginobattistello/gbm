@@ -31,7 +31,7 @@ def _trace_styles(n: int):
     return out[:n]
 
 
-def _prediction_panel(ax, family, y, pred):
+def _prediction_panel(ax, family, y, pred, prediction_method=None):
     """Observed outcomes against the model's trial-wise prediction."""
     y = np.asarray(y)
     pred = np.asarray(pred)
@@ -56,6 +56,10 @@ def _prediction_panel(ax, family, y, pred):
             ax.scatter(np.arange(len(y)) + 1, yy[:, j], s=7, color=color, alpha=0.35)
         ax.set_ylabel("observed / predicted")
         ax.set_title("A  continuous prediction")
+    if prediction_method == "response_at_predicted_state_mean":
+        ax.set_title("A  response at predicted state mean")
+        if family in {"bernoulli", "categorical"}:
+            ax.set_ylabel("plug-in P(y=1) / y" if family == "bernoulli" else "plug-in probability")
     ax.set_xlabel("trial")
     ax.grid(alpha=0.25)
 
@@ -64,7 +68,7 @@ def _parameter_path_panel(ax, result, subject):
     """Optimiser trajectory for each free parameter."""
     diag = result.math.diagnostics[subject]
     path = diag.search_path
-    if path is None or len(path) == 0:
+    if path is None or len(path) == 0 or path.shape[1] == 0:
         ax.text(0.5, 0.5, "no path retained", transform=ax.transAxes, ha="center")
     else:
         styles = _trace_styles(path.shape[1])
@@ -173,7 +177,7 @@ def plot_subject(result, subject: int = 0, *, figsize=(10, 9), display=True, sav
         axD = fig.add_subplot(gs[1, 1])
         axE = fig.add_subplot(gs[2, :])
         axF = fig.add_subplot(gs[3, :])
-        _prediction_panel(axA, result.input.family, result.data[subject]["y"], result.output.prediction[subject])
+        _prediction_panel(axA, result.input.family, result.data[subject]["y"], result.output.prediction[subject], result.output.prediction_method)
         _parameter_path_panel(axB, result, subject)
         _objective_panel(axC, result, subject)
         _parameter_estimates_panel(axD, result, subject)
